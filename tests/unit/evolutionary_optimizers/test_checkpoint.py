@@ -275,7 +275,7 @@ def test_agraph_individual_details_survive_backend_change(
     agraph.set_backend(load_backend)
     template = EvolvableExpression(agraph.get_expression_class()("X0"))
     restored = unpack_individuals(json.loads(json.dumps(metadata)), arrays,
-                                  "test", template)
+                                  "test", template, input_dimension=1)
     assert [individual_state(i) for i in restored] == \
         [individual_state(i) for i in individuals]
     for original, copy in zip(individuals, restored):
@@ -563,7 +563,7 @@ def test_terminal_references_are_validated(operator, message):
     arrays["p.commands"] = np.array([[operator, 3, 3]], dtype=np.uint8)
     arrays["p.command_offsets"] = np.array([0, 1])
     with pytest.raises(CheckpointError, match=message):
-        unpack_individuals(metadata, arrays, "p", individual)
+        unpack_individuals(metadata, arrays, "p", individual, input_dimension=1)
 
 
 # --------------------------------------------------------------------------- #
@@ -607,6 +607,35 @@ def test_variables_beyond_input_dimension_are_rejected(checkpoint_file,
         restored.load_from_file(checkpoint_file)
 
 
+class _CustomGenerator:
+    """A user generator without a component generator"""
+    def __init__(self, generator):
+        self._generator = generator
+
+    def __call__(self):
+        return self._generator()
+
+
+@pytest.mark.parametrize("load_backend", BACKENDS)
+def test_variables_need_input_dimension_from_optimizer(checkpoint_file,
+                                                       load_backend):
+    np.random.seed(19)
+    make_agraph_archipelago("python", seed=7, num_islands=1).dump_to_file(
+        checkpoint_file)
+
+    def widen_schema(metadata):
+        population = metadata["state"]["islands"][0]["population"]
+        population["variable_schemas"] = [[f"v{i}" for i in range(256)]]
+
+    _rewrite(checkpoint_file, edit_metadata=widen_schema,
+             edit_arrays=_set_first_command([0, 200, 200]))
+    restored = make_agraph_archipelago(load_backend, seed=8, num_islands=1)
+    island = restored.islands[0]
+    island._generator = _CustomGenerator(island._generator)
+    with pytest.raises(CheckpointError, match="input dimension could not"):
+        restored.load_from_file(checkpoint_file)
+
+
 def test_variables_beyond_variable_schema_are_rejected():
     agraph.set_backend("python")
     individual = EvolvableExpression(agraph.get_expression_class()(
@@ -615,7 +644,7 @@ def test_variables_beyond_variable_schema_are_rejected():
     arrays["p.commands"] = np.array([[0, 1, 1]], dtype=np.uint8)
     arrays["p.command_offsets"] = np.array([0, 1])
     with pytest.raises(CheckpointError, match="input variable"):
-        unpack_individuals(metadata, arrays, "p", individual)
+        unpack_individuals(metadata, arrays, "p", individual, input_dimension=1)
 
 
 I32, I64 = np.iinfo(np.int32), np.iinfo(np.int64)
@@ -637,11 +666,12 @@ def test_integer_bounds(backend, value, dtype, valid):
     integers[0] = value
     arrays["p.integers"] = integers
     if valid:
-        restored = unpack_individuals(metadata, arrays, "p", individual)[0]
+        restored = unpack_individuals(metadata, arrays, "p", individual,
+                                      input_dimension=1)[0]
         assert restored.expression.raw_integers[0] == value
     else:
         with pytest.raises(CheckpointError, match="out of range"):
-            unpack_individuals(metadata, arrays, "p", individual)
+            unpack_individuals(metadata, arrays, "p", individual, input_dimension=1)
 
 
 @pytest.mark.parametrize("edit_arrays", [

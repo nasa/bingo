@@ -6,12 +6,12 @@ bookkeeping, evaluation counts and EA diagnostics.  A JSON document stored in
 the archive describes the format version, scalar state and a short summary of
 the optimizer configuration.
 
-Checkpoints never contain code, callables or training data.  They are loaded
-with ``allow_pickle=False`` into an optimizer that the user has rebuilt with
-the same configuration (fitness function, generators, evolutionary algorithm,
-etc.).  Individuals are stored as packed numerical arrays with offsets, so an
-AGraph checkpoint can be restored with either the Python or the C++ AGraph
-backend regardless of which backend wrote it.
+Checkpoints are written without code, callables or training data.  They are
+loaded with ``allow_pickle=False`` (no unpickling) into an optimizer that the
+user has rebuilt with the same configuration (fitness function, generators,
+evolutionary algorithm, etc.).  Individuals are stored as packed numerical
+arrays with offsets, so an AGraph checkpoint can be restored with either the
+Python or the C++ AGraph backend regardless of which backend wrote it.
 """
 
 import json
@@ -384,8 +384,10 @@ def unpack_individuals(metadata, arrays, prefix, template, input_dimension=None)
         An individual produced by the current optimizer.  It determines the
         chromosome class (and AGraph backend) that is restored.
     input_dimension : int or None
-        Number of input variables of the current optimizer.  AGraph
-        individuals referencing variables beyond it are rejected.
+        Number of input variables, taken from the current optimizer's own
+        configuration (never from the checkpoint).  AGraph individuals
+        referencing variables beyond it are rejected, as are any that
+        reference input variables when it is None.
 
     Returns
     -------
@@ -442,6 +444,7 @@ def _get_offsets_from(get, name, count, data_length):
 def _unpack_expressions(metadata, get, count, template, input_dimension):
     # pylint: disable=import-outside-toplevel,too-many-locals
     from ..expressions.agraph.evolvable import EvolvableExpression
+    from ..expressions.agraph.pyagraph.operators import VARIABLE
 
     expression_class = type(template.expression)
     commands = get("commands", "u", (None, 3))
@@ -470,10 +473,19 @@ def _unpack_expressions(metadata, get, count, template, input_dimension):
     if np.any(~has_fitted & (np.diff(fitted_offsets) != 0)):
         raise CheckpointError("Checkpoint AGraph fitted constants are inconsistent")
 
-    # A schema names every input variable; otherwise the optimizer's input
-    # dimension bounds them.  (256 = no bound beyond the uint8 encoding.)
-    variable_limit = np.full(count, 256 if input_dimension is None else input_dimension)
-    schema_lengths = np.array([len(schema) for schema in schemas] + [256])
+    # Variable indices are bounded by the input dimension of the rebuilt
+    # optimizer; a checkpointed variable schema can only tighten the bound.
+    if input_dimension is None:
+        input_dimension = 0
+        if np.any(commands[:, 0] == VARIABLE):
+            raise CheckpointError(
+                "Cannot restore AGraph individuals that reference input variables: "
+                "the input dimension could not be established from the current "
+                "optimizer (its generator has no component_generator."
+                "input_x_dimension)"
+            )
+    variable_limit = np.full(count, input_dimension)
+    schema_lengths = np.array([len(schema) for schema in schemas] + [input_dimension])
     variable_limit = np.minimum(variable_limit, schema_lengths[variable_index])
     validate_command_arrays(commands, command_offsets, np.diff(constant_offsets),
                             np.diff(integer_offsets), variable_limit)

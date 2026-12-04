@@ -74,8 +74,10 @@ Checkpoints are data-only NumPy ``.npz`` files instead of pickle files.  They
 store the evolutionary state (populations, hall of fame, fitness values, ages,
 convergence bookkeeping, evaluation counts and EA diagnostics) but no code,
 custom callables, training data or random number generator state.  They are
-read with ``allow_pickle=False``, so loading an untrusted checkpoint cannot
-execute code.
+read with ``allow_pickle=False``, so loading does not unpickle data from the
+file.  Restored arrays and AGraph command stacks are validated before use, but
+treat checkpoints from untrusted sources with care: for example, a crafted file
+can still require large amounts of memory to read.
 
 Restoring a checkpoint requires rebuilding the optimizer in your own script
 (fitness function, generators, evolutionary algorithm, island, archipelago)
@@ -95,8 +97,16 @@ now end in ``.npz``.  Compatible configuration differences (e.g., population
 size) issue a ``CheckpointWarning``; incompatible ones (e.g., a different
 number of islands in a ``SerialArchipelago`` or a different chromosome type)
 raise a ``CheckpointError``.  AGraph checkpoints can be restored with either
-the Python or the C++ backend, whichever wrote them.  Pickle-based checkpoints
-from earlier versions are rejected.
+the Python or the C++ backend, whichever wrote them.  Restoring AGraph
+individuals that reference input variables requires an input dimension from
+the rebuilt optimizer (an ``AGraphGenerator``'s ``component_generator``);
+otherwise a ``CheckpointError`` is raised.  Pickle-based checkpoints from
+earlier versions are rejected.
+
+When a ``ParallelArchipelago`` checkpoint is restored with a different number
+of MPI processes, the existing behavior is kept: islands are reused cyclically
+(more processes) or the extra islands are dropped (fewer processes), and a
+``CheckpointWarning`` is issued.
 
 Backends
 --------

@@ -529,8 +529,8 @@ class EvolutionaryOptimizer(metaclass=ABCMeta):
 
         The checkpoint is a NumPy ``.npz`` archive containing populations,
         hall of fame, fitness values, ages, convergence bookkeeping,
-        evaluation counts and EA diagnostics.  It does not contain code,
-        callables, training data or random number generator state.
+        evaluation counts and EA diagnostics.  Code, callables, training data
+        and random number generator state are not written.
 
         Parameters
         ----------

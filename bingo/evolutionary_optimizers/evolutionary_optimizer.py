@@ -549,7 +549,9 @@ class EvolutionaryOptimizer(metaclass=ABCMeta):
         (fitness function, generators, evolutionary algorithm, etc.) as the
         one which wrote the checkpoint.  Compatible configuration differences
         produce a `CheckpointWarning`; incompatible ones raise a
-        `CheckpointError`.  Random number generator state is not restored.
+        `CheckpointError`.  The checkpoint is fully validated before the
+        optimizer is modified, so a failed load leaves it unchanged.  Random
+        number generator state is not restored.
 
         Parameters
         ----------
@@ -560,7 +562,8 @@ class EvolutionaryOptimizer(metaclass=ABCMeta):
         metadata, arrays = read_checkpoint(filename)
         state = get_value(metadata, "state", dict)
         error_if_different("optimizer type", get_value(state, "type", str), type_name(self))
-        self._unpack_state(state, arrays, CHECKPOINT_PREFIX)
+        restore = self._unpack_state(state, arrays, CHECKPOINT_PREFIX)
+        restore()
         LOGGER.log(DETAILED_INFO, "Loaded successfully")
 
     def _pack_state(self, prefix):
@@ -590,18 +593,35 @@ class EvolutionaryOptimizer(metaclass=ABCMeta):
         return state, arrays
 
     def _unpack_state(self, state, arrays, prefix):
-        """Restore evolutionary state collected by `_pack_state`"""
+        """Validate evolutionary state collected by `_pack_state`
+
+        Nothing is modified here.  Returns a callable that restores the
+        validated state into this optimizer and cannot fail.
+        """
         error_if_different("optimizer type", get_value(state, "type", str), type_name(self))
         hof_state = get_value(state, "hall_of_fame", dict, allow_none=True)
         template = None
         if self.hall_of_fame is not None and hof_state is not None:
             template = self._template_individual()
-        unpack_hall_of_fame(
-            self.hall_of_fame, hof_state, arrays, f"{prefix}.hall_of_fame", template
+        restore_hof = unpack_hall_of_fame(
+            self.hall_of_fame, hof_state, arrays, f"{prefix}.hall_of_fame", template,
+            self._input_dimension(),
         )
-        self.generational_age = get_value(state, "generational_age", int)
-        self._fitness_improvement_age = get_value(state, "fitness_improvement_age", int)
-        self._best_fitness = get_value(state, "best_fitness", float, allow_none=True)
+        generational_age = get_value(state, "generational_age", int, minimum=0)
+        improvement_age = get_value(state, "fitness_improvement_age", int, minimum=0)
+        best_fitness = get_value(state, "best_fitness", float, allow_none=True)
+
+        def restore():
+            restore_hof()
+            self.generational_age = generational_age
+            self._fitness_improvement_age = improvement_age
+            self._best_fitness = best_fitness
+
+        return restore
+
+    def _input_dimension(self):
+        """Number of input variables of the evolved individuals, if known"""
+        return None
 
     def _template_individual(self):
         """An individual of the type this optimizer evolves (used to restore

@@ -317,6 +317,81 @@ def test_load_rejects_pickle_on_all_procs():
     return mpi_assert_true(raised)
 
 
+def test_save_failure_on_one_proc_raises_on_all_procs():
+    archipelago = ParallelArchipelago(num_island(COMM_RANK),
+                                       non_blocking=False)
+    if COMM_RANK == COMM_SIZE - 1:
+        archipelago.island.population[0].fitness = (1.0, 2.0)
+    file_name = _shared_file_name("testing_pa_pack_failure")
+    try:
+        archipelago.dump_to_file(file_name)
+        raised = False
+    except (TypeError, CheckpointError):
+        raised = True
+    COMM.barrier()
+    written = os.path.exists(file_name)
+    return mpi_assert_true(raised and not written)
+
+
+def test_root_write_failure_raises_on_all_procs():
+    archipelago = ParallelArchipelago(num_island(COMM_RANK),
+                                       non_blocking=False)
+    try:
+        archipelago.dump_to_file("/nonexistent_bingo_dir/checkpoint.npz")
+        raised = False
+    except (OSError, CheckpointError):
+        raised = True
+    return mpi_assert_true(raised)
+
+
+def test_failed_load_leaves_all_procs_unchanged():
+    archipelago = ParallelArchipelago(num_island(COMM_RANK),
+                                       hall_of_fame=HallOfFame(4),
+                                       non_blocking=False)
+    archipelago.evolve(2)
+    file_name = _shared_file_name("testing_pa_corrupt_island")
+    archipelago.dump_to_file(file_name)
+    if COMM_RANK == 0:
+        with np.load(file_name, allow_pickle=False) as npz_file:
+            arrays = {key: npz_file[key] for key in npz_file.files}
+        last = f"optimizer.island{COMM_SIZE - 1}.population.values"
+        arrays.pop(last)
+        with open(file_name, "wb") as npz_file:
+            np.savez(npz_file, **arrays)
+    COMM.barrier()
+    target = ParallelArchipelago(num_island(COMM_RANK + 3),
+                                 hall_of_fame=HallOfFame(4),
+                                 non_blocking=False)
+    target.evolve(1)
+    before = _parallel_state(target)
+    try:
+        target.load_from_file(file_name)
+        raised = False
+    except CheckpointError:
+        raised = True
+    unchanged = _parallel_state(target) == before
+    COMM.barrier()
+    if COMM_RANK == 0:
+        os.remove(file_name)
+    return mpi_assert_true(raised and unchanged)
+
+
+def test_sync_frequency_is_preserved():
+    archipelago = ParallelArchipelago(num_island(COMM_RANK),
+                                       sync_frequency=10, non_blocking=True)
+    archipelago.evolve(3)
+    file_name = _shared_file_name("testing_pa_sync_frequency")
+    archipelago.dump_to_file(file_name)
+    restored = ParallelArchipelago(num_island(COMM_RANK), sync_frequency=10,
+                                   non_blocking=True)
+    _load_quietly(restored, file_name)
+    COMM.barrier()
+    if COMM_RANK == 0:
+        os.remove(file_name)
+    return mpi_assert_equal(restored._sync_frequency,
+                            archipelago._sync_frequency)
+
+
 def test_stale_checkpoint_removal():
     island = num_island(COMM_RANK)
     archipelago = ParallelArchipelago(island, non_blocking=False)

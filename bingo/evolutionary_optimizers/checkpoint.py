@@ -29,6 +29,8 @@ _ZIP_SIGNATURES = (b"PK\x03\x04", b"PK\x05\x06")
 _SIMPLIFICATIONS = ("cas", "reduce")
 _MULTIPLE_VALUE_KINDS = ("MultipleValueChromosome", "MultipleFloatChromosome")
 _AGRAPH_KIND = "EvolvableExpression"
+_INT64 = np.iinfo(np.int64)
+_INT32 = np.iinfo(np.int32)
 
 
 class CheckpointError(ValueError):
@@ -131,8 +133,8 @@ def read_checkpoint(filename):
 # --------------------------------------------------------------------------- #
 
 
-def get_value(mapping, key, expected_type, allow_none=False):
-    """Get a value from checkpoint metadata, checking its type"""
+def get_value(mapping, key, expected_type, allow_none=False, minimum=None):
+    """Get a value from checkpoint metadata, checking its type (and minimum)"""
     if not isinstance(mapping, dict) or key not in mapping:
         raise CheckpointError(f"Checkpoint metadata is missing '{key}'")
     value = mapping[key]
@@ -144,9 +146,22 @@ def get_value(mapping, key, expected_type, allow_none=False):
         valid = isinstance(value, (int, float)) and not isinstance(value, bool)
     else:
         valid = isinstance(value, expected_type)
-    if not valid:
+    if not valid or (minimum is not None and value < minimum):
         raise CheckpointError(f"Checkpoint metadata '{key}' has an invalid value")
     return float(value) if expected_type is float else value
+
+
+def int_array(array, key, minimum=None, maximum=None):
+    """Convert an integer checkpoint array to int64, rejecting out-of-range values
+
+    Bounds are compared as Python integers, so neither signed nor unsigned
+    values can overflow during the check.
+    """
+    lower = _INT64.min if minimum is None else minimum
+    upper = _INT64.max if maximum is None else maximum
+    if array.size and (int(array.min()) < lower or int(array.max()) > upper):
+        raise CheckpointError(f"Checkpoint array '{key}' has values out of range")
+    return array.astype(np.int64)
 
 
 def get_array(arrays, key, kinds, shape):
@@ -283,8 +298,23 @@ def _pack_values(individuals, arrays):
     for value in values:
         if value.ndim != 1 or value.dtype.kind not in "biuf":
             raise TypeError("Checkpointing supports only 1-D numeric chromosome values")
-    arrays["value_offsets"] = _offsets([len(v) for v in values])
-    arrays["values"] = np.concatenate(values)
+    offsets = _offsets([len(v) for v in values])
+    packed = np.concatenate(values)
+    # Packing upcasts mixed value types; refuse conversions that lose
+    # information (e.g., large integers stored with floats).
+    flat = packed.tolist()
+    for indv, start, end in zip(individuals, offsets[:-1], offsets[1:]):
+        restored, original = flat[start:end], list(indv.values)
+        if restored != original and not all(  # a != a is True only for NaN
+            a == b or (a != a and b != b)  # pylint: disable=comparison-with-itself
+            for a, b in zip(restored, original)
+        ):
+            raise TypeError(
+                "Chromosome values cannot be checkpointed without loss; use one "
+                "numeric type for the values of a population"
+            )
+    arrays["value_offsets"] = offsets
+    arrays["values"] = packed
 
 
 def _pack_expressions(expressions, metadata, arrays):
@@ -301,7 +331,7 @@ def _pack_expressions(expressions, metadata, arrays):
         simplified = tuple(expr.constants) if attempted else ()
         fitted.append(
             np.asarray(simplified, dtype=np.float64)
-            if attempted and simplified != tuple(raw)
+            if simplified and simplified != tuple(raw)
             else None
         )
 
@@ -339,7 +369,7 @@ def _pack_variable_schemas(expressions):
     return schemas, index
 
 
-def unpack_individuals(metadata, arrays, prefix, template):
+def unpack_individuals(metadata, arrays, prefix, template, input_dimension=None):
     """Rebuild chromosomes from packed arrays
 
     Parameters
@@ -353,6 +383,9 @@ def unpack_individuals(metadata, arrays, prefix, template):
     template : `Chromosome` or None
         An individual produced by the current optimizer.  It determines the
         chromosome class (and AGraph backend) that is restored.
+    input_dimension : int or None
+        Number of input variables of the current optimizer.  AGraph
+        individuals referencing variables beyond it are rejected.
 
     Returns
     -------
@@ -371,13 +404,15 @@ def unpack_individuals(metadata, arrays, prefix, template):
     def get(name, kinds, shape):
         return get_array(arrays, f"{prefix}.{name}", kinds, shape)
 
-    genetic_age = get("genetic_age", "iu", (count,))
+    genetic_age = int_array(
+        get("genetic_age", "iu", (count,)), f"{prefix}.genetic_age", minimum=0
+    )
     fitness = get("fitness", "f", (count,))
     fitness_is_none = get("fitness_is_none", "b", (count,))
     fit_set = get("fit_set", "b", (count,))
 
     if kind == _AGRAPH_KIND:
-        individuals = _unpack_expressions(metadata, get, count, template)
+        individuals = _unpack_expressions(metadata, get, count, template, input_dimension)
     else:
         individuals = _unpack_values(get, count, type(template))
 
@@ -398,13 +433,13 @@ def _unpack_values(get, count, chromosome_class):
 
 
 def _get_offsets_from(get, name, count, data_length):
-    offsets = get(name, "iu", (count + 1,)).astype(np.int64)
+    offsets = int_array(get(name, "iu", (count + 1,)), name, minimum=0)
     if offsets[0] != 0 or offsets[-1] != data_length or np.any(np.diff(offsets) < 0):
         raise CheckpointError(f"Checkpoint offsets '{name}' are inconsistent")
     return offsets
 
 
-def _unpack_expressions(metadata, get, count, template):
+def _unpack_expressions(metadata, get, count, template, input_dimension):
     # pylint: disable=import-outside-toplevel,too-many-locals
     from ..expressions.agraph.evolvable import EvolvableExpression
 
@@ -413,7 +448,8 @@ def _unpack_expressions(metadata, get, count, template):
     if commands.dtype != np.uint8:
         raise CheckpointError("Checkpoint AGraph commands must be uint8")
     constants = get("constants", "f", (None,))
-    integers = get("integers", "iu", (None,))
+    integers = int_array(get("integers", "iu", (None,)), "integers",
+                         minimum=int(_INT32.min), maximum=int(_INT32.max))
     fitted = get("fitted_constants", "f", (None,))
     command_offsets = _get_offsets_from(get, "command_offsets", count, len(commands))
     constant_offsets = _get_offsets_from(get, "constant_offsets", count, len(constants))
@@ -421,38 +457,37 @@ def _unpack_expressions(metadata, get, count, template):
     fitted_offsets = _get_offsets_from(get, "fitted_constant_offsets", count, len(fitted))
     fit_attempted = get("fit_attempted", "b", (count,))
     has_fitted = get("has_fitted_constants", "b", (count,))
-    simplification = get("simplification", "u", (count,))
     propagate = get("propagate_constants", "b", (count,))
-    variable_index = get("variable_index", "i", (count,))
+    simplification = int_array(get("simplification", "u", (count,)), "simplification",
+                               maximum=len(_SIMPLIFICATIONS) - 1)
 
     schemas = get_value(metadata, "variable_schemas", list)
     for schema in schemas:
         if not isinstance(schema, list) or not all(isinstance(s, str) for s in schema):
             raise CheckpointError("Checkpoint AGraph variable schemas are invalid")
-    if np.any(simplification >= len(_SIMPLIFICATIONS)):
-        raise CheckpointError("Checkpoint AGraph simplification codes are invalid")
-    if np.any((variable_index < -1) | (variable_index >= len(schemas))):
-        raise CheckpointError("Checkpoint AGraph variable indices are invalid")
+    variable_index = int_array(get("variable_index", "i", (count,)), "variable_index",
+                               minimum=-1, maximum=len(schemas) - 1)
     if np.any(~has_fitted & (np.diff(fitted_offsets) != 0)):
         raise CheckpointError("Checkpoint AGraph fitted constants are inconsistent")
 
+    # A schema names every input variable; otherwise the optimizer's input
+    # dimension bounds them.  (256 = no bound beyond the uint8 encoding.)
+    variable_limit = np.full(count, 256 if input_dimension is None else input_dimension)
+    schema_lengths = np.array([len(schema) for schema in schemas] + [256])
+    variable_limit = np.minimum(variable_limit, schema_lengths[variable_index])
+    validate_command_arrays(commands, command_offsets, np.diff(constant_offsets),
+                            np.diff(integer_offsets), variable_limit)
+
     individuals = []
     for i in range(count):
-        command_array = commands[command_offsets[i]:command_offsets[i + 1]].copy()
-        raw_constants = constants[constant_offsets[i]:constant_offsets[i + 1]]
-        raw_integers = integers[integer_offsets[i]:integer_offsets[i + 1]]
-        validate_command_array(command_array, len(raw_constants), len(raw_integers))
-        if np.any(np.abs(raw_integers) > np.iinfo(np.int32).max):
-            raise CheckpointError("Checkpoint AGraph integers are out of range")
-
         expr = expression_class(
             simplification=_SIMPLIFICATIONS[simplification[i]],
             propagate_constants=bool(propagate[i]),
             variables=schemas[variable_index[i]] if variable_index[i] >= 0 else None,
         )
-        expr.raw_command_array = command_array
-        expr.raw_constants = raw_constants.tolist()
-        expr.raw_integers = raw_integers.tolist()
+        expr.raw_command_array = commands[command_offsets[i]:command_offsets[i + 1]].copy()
+        expr.raw_constants = constants[constant_offsets[i]:constant_offsets[i + 1]].tolist()
+        expr.raw_integers = integers[integer_offsets[i]:integer_offsets[i + 1]].tolist()
         if has_fitted[i]:
             fitted_constants = fitted[fitted_offsets[i]:fitted_offsets[i + 1]].tolist()
             if len(fitted_constants) != len(expr.constants):
@@ -464,12 +499,24 @@ def _unpack_expressions(metadata, get, count, template):
     return individuals
 
 
-def validate_command_array(command_array, num_constants, num_integers):
-    """Check that an AGraph command array is a well-formed acyclic graph
+def validate_command_arrays(commands, offsets, num_constants, num_integers, num_variables):
+    # pylint: disable=too-many-locals
+    """Check that packed AGraph command arrays are well-formed acyclic graphs
 
     Operator IDs must be known, operator arguments must reference earlier
-    rows, and constant/integer terminals must reference existing values.
-    This is checked before any native expression object is built.
+    rows of the same individual, and constant/integer/variable terminals must
+    reference existing values.  This is checked before any native expression
+    object is built.
+
+    Parameters
+    ----------
+    commands : numpy.ndarray of uint8, shape (N, 3)
+        command arrays of all individuals, concatenated
+    offsets : numpy.ndarray of int64
+        start of each individual's rows in `commands` (plus the end)
+    num_constants, num_integers, num_variables : numpy.ndarray of int
+        per individual: number of available constants, integers and
+        input variables
     """
     # pylint: disable=import-outside-toplevel
     from ..expressions.agraph.pyagraph.operators import (
@@ -478,29 +525,36 @@ def validate_command_array(command_array, num_constants, num_integers):
         IS_ARITY_2_ARRAY,
         IS_TERMINAL_ARRAY,
         OPERATOR_NAMES,
+        VARIABLE,
     )
 
-    if command_array.shape[0] == 0:
+    if commands.shape[0] == 0:
         return
-    operators = command_array[:, 0]
+    owner = np.repeat(np.arange(len(offsets) - 1), np.diff(offsets))
+    rows = np.arange(commands.shape[0]) - offsets[owner]
+    operators = commands[:, 0]
     known = np.zeros(256, dtype=bool)
     known[list(OPERATOR_NAMES)] = True
     if not np.all(known[operators]):
         raise CheckpointError("Checkpoint AGraph contains unknown operator IDs")
 
-    rows = np.arange(command_array.shape[0])
-    params_1 = command_array[:, 1].astype(np.int64)
-    params_2 = command_array[:, 2].astype(np.int64)
+    params_1 = commands[:, 1].astype(np.int64)
+    params_2 = commands[:, 2].astype(np.int64)
     is_terminal = IS_TERMINAL_ARRAY[operators]
     is_arity_2 = IS_ARITY_2_ARRAY[operators]
     if np.any(~is_terminal & (params_1 >= rows)) or np.any(
         is_arity_2 & (params_2 >= rows)
     ):
         raise CheckpointError("Checkpoint AGraph references a later or missing row")
-    if np.any((operators == CONSTANT) & (params_1 >= num_constants)):
+    if np.any((operators == CONSTANT) & (params_1 >= num_constants[owner])):
         raise CheckpointError("Checkpoint AGraph references a missing constant")
-    if np.any((operators == INTEGER) & (params_1 >= num_integers)):
+    if np.any((operators == INTEGER) & (params_1 >= num_integers[owner])):
         raise CheckpointError("Checkpoint AGraph references a missing integer")
+    if np.any((operators == VARIABLE) & (params_1 >= num_variables[owner])):
+        raise CheckpointError(
+            "Checkpoint AGraph references an input variable beyond the current "
+            "optimizer's input dimension"
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -523,33 +577,41 @@ def pack_hall_of_fame(hall_of_fame, prefix):
     return metadata, arrays
 
 
-def unpack_hall_of_fame(hall_of_fame, metadata, arrays, prefix, template):
-    """Restore the contents of an existing hall of fame"""
-    if metadata is None and hall_of_fame is None:
-        return
+def unpack_hall_of_fame(hall_of_fame, metadata, arrays, prefix, template,
+                        input_dimension=None):
+    """Validate a checkpointed hall of fame
+
+    Returns
+    -------
+    callable :
+        restores the contents into `hall_of_fame` (cannot fail)
+    """
     if metadata is None or hall_of_fame is None:
-        warn_if_different(
-            "hall of fame", None if metadata is None else metadata.get("type"),
-            type_name(hall_of_fame),
-        )
-        if hall_of_fame is not None:
-            hall_of_fame.clear()
-        return
+        if (metadata is None) != (hall_of_fame is None):
+            warn_if_different(
+                "hall of fame", None if metadata is None else metadata.get("type"),
+                type_name(hall_of_fame),
+            )
+        return hall_of_fame.clear if hall_of_fame is not None else lambda: None
     # pylint: disable=protected-access
     warn_if_different("hall of fame type", get_value(metadata, "type", str),
                       type_name(hall_of_fame))
     saved_max_size = get_value(metadata, "max_size", int, allow_none=True)
     warn_if_different("hall of fame size", saved_max_size, hall_of_fame._max_size)
     members_meta = get_value(metadata, "members", dict)
-    members = unpack_individuals(members_meta, arrays, f"{prefix}.members", template)
-    keys = get_array(arrays, f"{prefix}.keys", "f", (len(members),))
-    hall_of_fame.clear()
-    hall_of_fame._keys.extend(float(k) for k in keys)
-    hall_of_fame._items.extend(members)
+    members = unpack_individuals(members_meta, arrays, f"{prefix}.members", template,
+                                 input_dimension)
+    keys = [float(k) for k in get_array(arrays, f"{prefix}.keys", "f", (len(members),))]
     max_size = hall_of_fame._max_size
-    if max_size != saved_max_size:  # keep the best members that fit
-        while max_size is not None and len(hall_of_fame) > max_size:
-            hall_of_fame.remove(-1)
+    if max_size is not None and max_size != saved_max_size:  # keep the best that fit
+        members, keys = members[:max_size], keys[:max_size]
+
+    def restore():
+        hall_of_fame.clear()
+        hall_of_fame._keys.extend(keys)
+        hall_of_fame._items.extend(members)
+
+    return restore
 
 
 def pack_diagnostics(diagnostics, prefix):
@@ -568,13 +630,27 @@ def pack_diagnostics(diagnostics, prefix):
 
 
 def unpack_diagnostics(diagnostics, metadata, arrays, prefix):
-    """Restore EA diagnostics into an existing diagnostics object"""
+    """Validate checkpointed EA diagnostics
+
+    Returns
+    -------
+    callable :
+        restores the statistics into `diagnostics` (cannot fail)
+    """
     # pylint: disable=protected-access
     error_if_different("crossover types", get_value(metadata, "crossover_types", list),
                        [str(t) for t in diagnostics._crossover_types])
     error_if_different("mutation types", get_value(metadata, "mutation_types", list),
                        [str(t) for t in diagnostics._mutation_types])
+    stats = {}
     for name in ("crossover_stats", "mutation_stats", "cross_mut_stats"):
         current = getattr(diagnostics, f"_{name}")
-        saved = get_array(arrays, f"{prefix}.{name}", "iu", current.shape)
-        setattr(diagnostics, f"_{name}", saved.astype(current.dtype))
+        key = f"{prefix}.{name}"
+        saved = int_array(get_array(arrays, key, "iu", current.shape), key, minimum=0)
+        stats[f"_{name}"] = saved.astype(current.dtype)
+
+    def restore():
+        for name, value in stats.items():
+            setattr(diagnostics, name, value)
+
+    return restore

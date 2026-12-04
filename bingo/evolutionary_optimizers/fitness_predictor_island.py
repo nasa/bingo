@@ -29,6 +29,7 @@ from .checkpoint import (
     error_if_different,
     get_array,
     get_value,
+    int_array,
     pack_hall_of_fame,
     pack_individuals,
     unpack_hall_of_fame,
@@ -335,7 +336,7 @@ class FitnessPredictorIsland(Island):
         return state, arrays
 
     def _unpack_state(self, state, arrays, prefix):
-        # pylint: disable=protected-access
+        # pylint: disable=protected-access,too-many-locals
         error_if_different(
             "training data size",
             get_value(state, "full_data_size", int),
@@ -352,42 +353,53 @@ class FitnessPredictorIsland(Island):
             get_value(trainer_state, "count", int),
             self._trainer_population_size,
         )
+        template = self._template_individual()
         trainers = unpack_individuals(
-            trainer_state, arrays, f"{prefix}.trainers", self._template_individual()
+            trainer_state, arrays, f"{prefix}.trainers", template, self._input_dimension()
         )
         if not trainers:
             raise CheckpointError("Checkpoint has no fitness predictor trainers")
         true_fitness = get_array(
             arrays, f"{prefix}.trainer_true_fitness", "f", (len(trainers),)
         )
-        next_trainer = get_value(state, "next_trainer_to_update", int)
-        if not 0 <= next_trainer < len(trainers):
+        next_trainer = get_value(state, "next_trainer_to_update", int, minimum=0)
+        if next_trainer >= len(trainers):
             raise CheckpointError("Checkpoint trainer index is out of range")
-        active_values = get_array(
-            arrays, f"{prefix}.active_predictor_values", "iu", (None,)
-        )
-        if np.any(active_values < 0) or np.any(active_values >= self._full_data_size):
-            raise CheckpointError("Checkpoint fitness predictor indices are out of range")
+        active_key = f"{prefix}.active_predictor_values"
+        active_values = int_array(
+            get_array(arrays, active_key, "iu", (None,)),
+            active_key,
+            minimum=0,
+            maximum=self._full_data_size - 1,
+        ).tolist()
+        training_subset = self._full_training_data[active_values]
+        point_eval_count = get_value(state, "point_eval_count", int, minimum=0)
 
-        self._predictor_island._unpack_state(
+        restore_predictor_island = self._predictor_island._unpack_state(
             get_value(state, "predictor_island", dict),
             arrays,
             f"{prefix}.predictor_island",
         )
-        super()._unpack_state(state, arrays, prefix)
-        unpack_hall_of_fame(
+        restore_island = super()._unpack_state(state, arrays, prefix)
+        restore_predicted_hof = unpack_hall_of_fame(
             self._hof_w_predicted_fitness,
             get_value(state, "predicted_hall_of_fame", dict, allow_none=True),
             arrays,
             f"{prefix}.predicted_hall_of_fame",
-            self._template_individual(),
+            template,
+            self._input_dimension(),
         )
-        pred_fit = self._predictor_fitness_function
-        pred_fit._trainers = trainers
-        pred_fit._true_fitness_for_trainers = [float(f) for f in true_fitness]
-        pred_fit._next_trainer_to_update = next_trainer
-        pred_fit.point_eval_count = get_value(state, "point_eval_count", int)
-        self._active_predictor_values = active_values.tolist()
-        self._fitness_function.training_data = self._full_training_data[
-            self._active_predictor_values
-        ]
+
+        def restore():
+            restore_predictor_island()
+            restore_island()
+            restore_predicted_hof()
+            pred_fit = self._predictor_fitness_function
+            pred_fit._trainers = trainers
+            pred_fit._true_fitness_for_trainers = [float(f) for f in true_fitness]
+            pred_fit._next_trainer_to_update = next_trainer
+            pred_fit.point_eval_count = point_eval_count
+            self._active_predictor_values = active_values
+            self._fitness_function.training_data = training_subset
+
+        return restore

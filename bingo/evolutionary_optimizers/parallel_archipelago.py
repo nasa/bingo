@@ -287,26 +287,37 @@ class ParallelArchipelago(Archipelago):
         if self.comm_rank == 0:
             LOGGER.log(INFO, "Saving checkpoint: %s", filename)
 
-        # pylint: disable=protected-access
-        island_state = self.island._pack_state(
-            f"{CHECKPOINT_PREFIX}.island{self.comm_rank}"
-        )
+        island_state, error = None, None
+        try:
+            # pylint: disable=protected-access
+            island_state = self.island._pack_state(
+                f"{CHECKPOINT_PREFIX}.island{self.comm_rank}"
+            )
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            error = err  # re-raised on all processes to avoid a deadlock
+        self._raise_if_any_rank_failed(error, "Saving")
         all_island_states = self.comm.gather(island_state, root=0)
 
         if self.comm_rank == 0:
-            state, arrays = self._pack_state(CHECKPOINT_PREFIX)
-            state["islands"] = []
-            for island_meta, island_arrays in all_island_states:
-                state["islands"].append(island_meta)
-                arrays.update(island_arrays)
-            write_checkpoint(filename, {"state": state}, arrays)
+            try:
+                state, arrays = self._pack_state(CHECKPOINT_PREFIX)
+                state["islands"] = []
+                for island_meta, island_arrays in all_island_states:
+                    state["islands"].append(island_meta)
+                    arrays.update(island_arrays)
+                write_checkpoint(filename, {"state": state}, arrays)
+            except Exception as err:  # pylint: disable=broad-exception-caught
+                error = err
+        self._raise_if_any_rank_failed(error, "Saving")
+        if self.comm_rank == 0:
             LOGGER.log(DETAILED_INFO, "Saved successfully")
 
     def load_from_file(self, filename):
         """Restore evolutionary state from a checkpoint file
 
         Must be called by all processes.  The root process reads the file and
-        distributes the islands.  If the number of processes differs from the
+        distributes the islands.  No process is modified unless the
+        checkpoint is valid on all processes.  If the number of processes differs from the
         number of islands in the checkpoint, islands are reused cyclically
         (more processes) or truncated (fewer processes), and a
         `CheckpointWarning` is issued.  See `EvolutionaryOptimizer.load_from_file`.
@@ -323,21 +334,25 @@ class ParallelArchipelago(Archipelago):
                 payloads, shared = self._read_and_split_checkpoint(filename)
             except Exception as err:  # pylint: disable=broad-exception-caught
                 error = err  # re-raised on all processes to avoid a deadlock
-        self._raise_if_any_rank_failed(error)
+        self._raise_if_any_rank_failed(error, "Loading")
 
         payload = self.comm.scatter(payloads, root=0)
         shared = self.comm.bcast(shared, root=0)
-        error = None
+        error, restores = None, []
         try:
             with warnings.catch_warnings():
                 if self.comm_rank != 0:
                     warnings.simplefilter("ignore", CheckpointWarning)
-                self._unpack_state(shared[0], shared[1], CHECKPOINT_PREFIX)
+                restores.append(
+                    self._unpack_state(shared[0], shared[1], CHECKPOINT_PREFIX)
+                )
                 # pylint: disable=protected-access
-                self.island._unpack_state(*payload)
+                restores.append(self.island._unpack_state(*payload))
         except Exception as err:  # pylint: disable=broad-exception-caught
             error = err  # re-raised on all processes to avoid a deadlock
-        self._raise_if_any_rank_failed(error)
+        self._raise_if_any_rank_failed(error, "Loading")
+        for restore in restores:
+            restore()
 
         if self.comm_rank == 0:
             LOGGER.log(DETAILED_INFO, "Loaded successfully")
@@ -363,15 +378,34 @@ class ParallelArchipelago(Archipelago):
         shared_arrays = {k: v for k, v in arrays.items() if k.startswith(hof_prefix)}
         return payloads, (state, shared_arrays)
 
-    def _raise_if_any_rank_failed(self, error):
+    def _raise_if_any_rank_failed(self, error, action):
         messages = self.comm.allgather(None if error is None else str(error))
         if error is not None:
             raise error
         for rank, message in enumerate(messages):
             if message is not None:
                 raise CheckpointError(
-                    f"Loading checkpoint failed on process {rank}: {message}"
+                    f"{action} checkpoint failed on process {rank}: {message}"
                 )
+
+    def _pack_state(self, prefix):
+        state, arrays = super()._pack_state(prefix)
+        state["sync_frequency"] = int(self._sync_frequency)
+        return state, arrays
+
+    def _unpack_state(self, state, arrays, prefix):
+        sync_frequency = get_value(state, "sync_frequency", int, minimum=1)
+        restore_base = super()._unpack_state(state, arrays, prefix)
+
+        def restore():
+            restore_base()
+            self._sync_frequency = sync_frequency
+
+        return restore
+
+    def _input_dimension(self):
+        # pylint: disable=protected-access
+        return self.island._input_dimension()
 
     def _template_individual(self):
         # pylint: disable=protected-access

@@ -541,7 +541,7 @@ def _corrupt_command(column, value):
     (_set(AG + "constants", np.zeros(0)), "offsets"),
     (_set(AG + "simplification", np.full(20, 9, dtype=np.uint8)),
      "simplification"),
-    (_set(AG + "variable_index", np.full(20, 4)), "variable indices"),
+    (_set(AG + "variable_index", np.full(20, 4)), "variable_index"),
 ])
 def test_malformed_agraphs_are_rejected_before_restoring(
         checkpoint_file, load_backend, edit_arrays, message):
@@ -581,3 +581,143 @@ def test_rotated_checkpoints_are_loadable(tmp_path):
     restored = make_island()
     restored.load_from_file(f"{base}_5.npz")
     assert island_state(restored) == island_state(island)
+
+
+# --------------------------------------------------------------------------- #
+#  Audit regressions                                                           #
+# --------------------------------------------------------------------------- #
+
+def _set_first_command(command):
+    def edit(arrays):
+        commands = arrays[AG + "commands"].copy()
+        commands[0] = command
+        arrays[AG + "commands"] = commands
+    return edit
+
+
+@pytest.mark.parametrize("load_backend", BACKENDS)
+def test_variables_beyond_input_dimension_are_rejected(checkpoint_file,
+                                                       load_backend):
+    np.random.seed(14)
+    make_agraph_archipelago("python", seed=7, num_islands=1).dump_to_file(
+        checkpoint_file)
+    _rewrite(checkpoint_file, edit_arrays=_set_first_command([0, 200, 200]))
+    restored = make_agraph_archipelago(load_backend, seed=8, num_islands=1)
+    with pytest.raises(CheckpointError, match="input variable"):
+        restored.load_from_file(checkpoint_file)
+
+
+def test_variables_beyond_variable_schema_are_rejected():
+    agraph.set_backend("python")
+    individual = EvolvableExpression(agraph.get_expression_class()(
+        "v + v", variables=["v"]))
+    metadata, arrays = pack_individuals([individual], "p")
+    arrays["p.commands"] = np.array([[0, 1, 1]], dtype=np.uint8)
+    arrays["p.command_offsets"] = np.array([0, 1])
+    with pytest.raises(CheckpointError, match="input variable"):
+        unpack_individuals(metadata, arrays, "p", individual)
+
+
+I32, I64 = np.iinfo(np.int32), np.iinfo(np.int64)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("value, dtype, valid", [
+    (I32.min, np.int64, True), (I32.max, np.int64, True),
+    (I32.min - 1, np.int64, False), (I32.max + 1, np.int64, False),
+    (I64.min, np.int64, False), (I64.max, np.int64, False),
+    (np.iinfo(np.uint64).max, np.uint64, False),
+])
+def test_integer_bounds(backend, value, dtype, valid):
+    agraph.set_backend(backend)
+    individual = EvolvableExpression(agraph.get_expression_class()(
+        "X0**2 + 4*X0"))
+    metadata, arrays = pack_individuals([individual], "p")
+    integers = arrays["p.integers"].astype(dtype)
+    integers[0] = value
+    arrays["p.integers"] = integers
+    if valid:
+        restored = unpack_individuals(metadata, arrays, "p", individual)[0]
+        assert restored.expression.raw_integers[0] == value
+    else:
+        with pytest.raises(CheckpointError, match="out of range"):
+            unpack_individuals(metadata, arrays, "p", individual)
+
+
+@pytest.mark.parametrize("edit_arrays", [
+    _set(POP + "genetic_age", np.full(20, np.iinfo(np.uint64).max,
+                                      dtype=np.uint64)),
+    _set(POP + "genetic_age", np.full(20, -1)),
+    _set("optimizer.diagnostics.mutation_stats",
+         np.full((1, 3), np.iinfo(np.uint64).max, dtype=np.uint64)),
+    _set(POP + "value_offsets",
+         np.r_[0, np.full(20, np.iinfo(np.uint64).max)].astype(np.uint64)),
+])
+def test_unsigned_and_negative_overflow_is_rejected(checkpoint_file,
+                                                    edit_arrays):
+    make_island().dump_to_file(checkpoint_file)
+    _rewrite(checkpoint_file, edit_arrays=edit_arrays)
+    with pytest.raises(CheckpointError, match="out of range|offsets"):
+        make_island().load_from_file(checkpoint_file)
+
+
+@pytest.mark.parametrize("key", ["generational_age", "fitness_improvement_age",
+                                 "fitness_evaluation_count"])
+def test_negative_counters_are_rejected(checkpoint_file, key):
+    make_island().dump_to_file(checkpoint_file)
+    _rewrite(checkpoint_file, edit_metadata=lambda m: m["state"].update(
+        {key: -5}))
+    with pytest.raises(CheckpointError, match="invalid value"):
+        make_island().load_from_file(checkpoint_file)
+
+
+def test_failed_load_leaves_archipelago_unchanged(checkpoint_file):
+    np.random.seed(15)
+    source = SerialArchipelago(make_island(hall_of_fame=HallOfFame(3)),
+                               num_islands=2, hall_of_fame=HallOfFame(3))
+    source.evolve(3)
+    source.dump_to_file(checkpoint_file)
+    _rewrite(checkpoint_file, edit_arrays=_drop(
+        "optimizer.island1.population.values"))
+    np.random.seed(16)
+    target = SerialArchipelago(make_island(hall_of_fame=HallOfFame(3)),
+                               num_islands=2, hall_of_fame=HallOfFame(3))
+    target.evolve(1)
+    before = archipelago_state(target)
+    with pytest.raises(CheckpointError):
+        target.load_from_file(checkpoint_file)
+    assert archipelago_state(target) == before
+
+
+def test_failed_load_leaves_fitness_predictor_island_unchanged(
+        checkpoint_file):
+    np.random.seed(17)
+    make_fp_island().dump_to_file(checkpoint_file)
+    _rewrite(checkpoint_file, edit_arrays=_drop(
+        "optimizer.predicted_hall_of_fame.keys"))
+    np.random.seed(18)
+    target = make_fp_island()
+    target.evolve(2)
+    before = fp_island_state(target)
+    with pytest.raises(CheckpointError):
+        target.load_from_file(checkpoint_file)
+    assert fp_island_state(target) == before
+
+
+def test_lossy_values_cannot_be_saved(checkpoint_file):
+    island = make_island()
+    island.population[0].values = [2**53 + 1, 0.5]
+    with pytest.raises(TypeError, match="without loss"):
+        island.dump_to_file(checkpoint_file)
+
+
+def test_mixed_value_types_restore_equal_values(checkpoint_file):
+    island = make_island()
+    island.population[0].values = [1, True, 0, False, 3]
+    island.population[1].values = [0.5, float("nan"), 2.0]
+    island.dump_to_file(checkpoint_file)
+    restored = make_island()
+    restored.load_from_file(checkpoint_file)
+    assert restored.population[0].values == [1, 1, 0, 0, 3]
+    assert restored.population[1].values[0] == 0.5
+    assert np.isnan(restored.population[1].values[1])

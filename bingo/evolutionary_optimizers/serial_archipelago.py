@@ -145,6 +145,10 @@ class SerialArchipelago(Archipelago):
         # pylint: disable=protected-access
         return self.islands[0]._template_individual()
 
+    def _input_dimension(self):
+        # pylint: disable=protected-access
+        return self.islands[0]._input_dimension()
+
     def _pack_state(self, prefix):
         state, arrays = super()._pack_state(prefix)
         state["islands"] = []
@@ -158,7 +162,15 @@ class SerialArchipelago(Archipelago):
     def _unpack_state(self, state, arrays, prefix):
         island_states = get_value(state, "islands", list)
         error_if_different("number of islands", len(island_states), len(self.islands))
-        super()._unpack_state(state, arrays, prefix)
+        restores = [super()._unpack_state(state, arrays, prefix)]
         for i, (island, island_state) in enumerate(zip(self.islands, island_states)):
             # pylint: disable=protected-access
-            island._unpack_state(island_state, arrays, f"{prefix}.island{i}")
+            restores.append(
+                island._unpack_state(island_state, arrays, f"{prefix}.island{i}")
+            )
+
+        def restore():
+            for restore_part in restores:
+                restore_part()
+
+        return restore

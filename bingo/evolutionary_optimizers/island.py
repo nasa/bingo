@@ -214,14 +214,25 @@ class Island(EvolutionaryOptimizer):
         )
         template = self._template_individual()
         population = unpack_individuals(
-            pop_state, arrays, f"{prefix}.population", template
+            pop_state, arrays, f"{prefix}.population", template, self._input_dimension()
         )
-        unpack_diagnostics(
+        restore_diagnostics = unpack_diagnostics(
             self._ea.diagnostics,
             get_value(state, "diagnostics", dict),
             arrays,
             f"{prefix}.diagnostics",
         )
-        super()._unpack_state(state, arrays, prefix)
-        self.population = population
-        self._ea.evaluation.eval_count = get_value(state, "fitness_evaluation_count", int)
+        eval_count = get_value(state, "fitness_evaluation_count", int, minimum=0)
+        restore_base = super()._unpack_state(state, arrays, prefix)
+
+        def restore():
+            restore_base()
+            restore_diagnostics()
+            self.population = population
+            self._ea.evaluation.eval_count = eval_count
+
+        return restore
+
+    def _input_dimension(self):
+        component_generator = getattr(self._generator, "component_generator", None)
+        return getattr(component_generator, "input_x_dimension", None)

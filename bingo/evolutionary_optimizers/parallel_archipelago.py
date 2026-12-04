@@ -5,8 +5,9 @@ This module defines the Archipelago data structure that runs in parallel on
 multiple processors.
 """
 
-from copy import copy, deepcopy
+from copy import deepcopy
 import os
+import warnings
 from datetime import datetime
 import logging
 
@@ -24,6 +25,15 @@ except ModuleNotFoundError as error:
     ) from error
 
 from .archipelago import Archipelago
+from .checkpoint import (
+    CheckpointError,
+    CheckpointWarning,
+    get_value,
+    read_checkpoint,
+    warn_if_different,
+    write_checkpoint,
+)
+from .evolutionary_optimizer import CHECKPOINT_PREFIX
 from ..util.log import INFO, DETAILED_INFO
 
 LOGGER = logging.getLogger(__name__)
@@ -264,33 +274,142 @@ class ParallelArchipelago(Archipelago):
         return sum(all_diagnostics)
 
     def dump_to_file(self, filename):
-        """Dump the ParallelArchipelago object to a pickle file
+        """Save the evolutionary state to a data-only checkpoint file
 
-        The file will contain a pickle dump of a list of all the processors'
-        ParallelArchipelago objects.
+        The islands of all processes are gathered and written by the root
+        process.  See `EvolutionaryOptimizer.dump_to_file`.
 
         Parameters
         ----------
         filename : str
-            the name of the pickle file to dump
+            the name of the checkpoint file (written exactly as given)
         """
         if self.comm_rank == 0:
             LOGGER.log(INFO, "Saving checkpoint: %s", filename)
 
-        pickleable_copy = self._copy_without_mpi()
-        all_par_archs = self.comm.gather(pickleable_copy, root=0)
+        island_state, error = None, None
+        try:
+            # pylint: disable=protected-access
+            island_state = self.island._pack_state(
+                f"{CHECKPOINT_PREFIX}.island{self.comm_rank}"
+            )
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            error = err  # re-raised on all processes to avoid a deadlock
+        self._raise_if_any_rank_failed(error, "Saving")
+        all_island_states = self.comm.gather(island_state, root=0)
 
         if self.comm_rank == 0:
-            with open(filename, "wb") as dump_file:
-                dill.dump(all_par_archs, dump_file, protocol=dill.HIGHEST_PROTOCOL)
+            try:
+                state, arrays = self._pack_state(CHECKPOINT_PREFIX)
+                state["islands"] = []
+                for island_meta, island_arrays in all_island_states:
+                    state["islands"].append(island_meta)
+                    arrays.update(island_arrays)
+                write_checkpoint(filename, {"state": state}, arrays)
+            except Exception as err:  # pylint: disable=broad-exception-caught
+                error = err
+        self._raise_if_any_rank_failed(error, "Saving")
+        if self.comm_rank == 0:
             LOGGER.log(DETAILED_INFO, "Saved successfully")
 
-    def _copy_without_mpi(self):
-        no_mpi_copy = copy(self)
-        no_mpi_copy.comm = None
-        no_mpi_copy.comm_size = None
-        no_mpi_copy.comm_rank = None
-        return no_mpi_copy
+    def load_from_file(self, filename):
+        """Restore evolutionary state from a checkpoint file
+
+        Must be called by all processes.  The root process reads the file and
+        distributes the islands.  No process is modified unless the
+        checkpoint is valid on all processes.  If the number of processes differs from the
+        number of islands in the checkpoint, islands are reused cyclically
+        (more processes) or truncated (fewer processes), and a
+        `CheckpointWarning` is issued.  See `EvolutionaryOptimizer.load_from_file`.
+
+        Parameters
+        ----------
+        filename : str
+            the name of a checkpoint file written by `dump_to_file`
+        """
+        payloads, shared, error = None, None, None
+        if self.comm_rank == 0:
+            LOGGER.log(INFO, "Loading checkpoint file: %s", filename)
+            try:
+                payloads, shared = self._read_and_split_checkpoint(filename)
+            except Exception as err:  # pylint: disable=broad-exception-caught
+                error = err  # re-raised on all processes to avoid a deadlock
+        self._raise_if_any_rank_failed(error, "Loading")
+
+        payload = self.comm.scatter(payloads, root=0)
+        shared = self.comm.bcast(shared, root=0)
+        error, restores = None, []
+        try:
+            with warnings.catch_warnings():
+                if self.comm_rank != 0:
+                    warnings.simplefilter("ignore", CheckpointWarning)
+                restores.append(
+                    self._unpack_state(shared[0], shared[1], CHECKPOINT_PREFIX)
+                )
+                # pylint: disable=protected-access
+                restores.append(self.island._unpack_state(*payload))
+        except Exception as err:  # pylint: disable=broad-exception-caught
+            error = err  # re-raised on all processes to avoid a deadlock
+        self._raise_if_any_rank_failed(error, "Loading")
+        for restore in restores:
+            restore()
+
+        if self.comm_rank == 0:
+            LOGGER.log(DETAILED_INFO, "Loaded successfully")
+
+    def _read_and_split_checkpoint(self, filename):
+        metadata, arrays = read_checkpoint(filename)
+        state = get_value(metadata, "state", dict)
+        island_states = get_value(state, "islands", list)
+        if not island_states:
+            raise CheckpointError("Checkpoint contains no islands")
+        warn_if_different(
+            "number of islands (MPI processes)", len(island_states), self.comm_size
+        )
+        payloads = []
+        for rank in range(self.comm_size):
+            source = rank % len(island_states)
+            prefix = f"{CHECKPOINT_PREFIX}.island{source}"
+            island_arrays = {
+                k: v for k, v in arrays.items() if k.startswith(f"{prefix}.")
+            }
+            payloads.append((island_states[source], island_arrays, prefix))
+        hof_prefix = f"{CHECKPOINT_PREFIX}.hall_of_fame."
+        shared_arrays = {k: v for k, v in arrays.items() if k.startswith(hof_prefix)}
+        return payloads, (state, shared_arrays)
+
+    def _raise_if_any_rank_failed(self, error, action):
+        messages = self.comm.allgather(None if error is None else str(error))
+        if error is not None:
+            raise error
+        for rank, message in enumerate(messages):
+            if message is not None:
+                raise CheckpointError(
+                    f"{action} checkpoint failed on process {rank}: {message}"
+                )
+
+    def _pack_state(self, prefix):
+        state, arrays = super()._pack_state(prefix)
+        state["sync_frequency"] = int(self._sync_frequency)
+        return state, arrays
+
+    def _unpack_state(self, state, arrays, prefix):
+        sync_frequency = get_value(state, "sync_frequency", int, minimum=1)
+        restore_base = super()._unpack_state(state, arrays, prefix)
+
+        def restore():
+            restore_base()
+            self._sync_frequency = sync_frequency
+
+        return restore
+
+    def _input_dimension(self):
+        # pylint: disable=protected-access
+        return self.island._input_dimension()
+
+    def _template_individual(self):
+        # pylint: disable=protected-access
+        return self.island._template_individual()
 
     def _remove_stale_checkpoint(self):
         if self.comm_rank == 0:
@@ -299,44 +418,3 @@ class ParallelArchipelago(Archipelago):
                 self._previous_checkpoints[0],
             )
             os.remove(self._previous_checkpoints.pop(0))
-
-
-def load_parallel_archipelago_from_file(filename):
-    """Load a ParallelArchipelago objects from a pickle file
-
-    Parameters
-    ----------
-    filename : str
-        the name of the pickle file to load
-
-    Returns
-    -------
-    str :
-        an evolutionary optimizer
-    """
-    comm = MPI.COMM_WORLD
-    comm_rank = comm.Get_rank()
-    comm_size = comm.Get_size()
-
-    if comm_rank == 0:
-        LOGGER.log(INFO, "Loading checkpoint file: %s", filename)
-        with open(filename, "rb") as load_file:
-            all_par_archs = dill.load(load_file)
-            loaded_size = len(all_par_archs)
-            if comm_size < loaded_size:
-                all_par_archs = all_par_archs[:comm_size]
-            elif comm_size > loaded_size:
-                all_par_archs = [
-                    all_par_archs[i % loaded_size] for i in range(comm_size)
-                ]
-    else:
-        all_par_archs = None
-
-    par_arch = comm.scatter(all_par_archs, root=0)
-    par_arch.comm = comm
-    par_arch.comm_rank = comm_rank
-    par_arch.comm_size = comm_size
-
-    if comm_rank == 0:
-        LOGGER.log(DETAILED_INFO, "Loaded successfully")
-    return par_arch

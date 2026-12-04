@@ -8,6 +8,15 @@ import logging
 import numpy as np
 
 from .evolutionary_optimizer import EvolutionaryOptimizer
+from .checkpoint import (
+    get_value,
+    pack_diagnostics,
+    pack_individuals,
+    type_name,
+    unpack_diagnostics,
+    unpack_individuals,
+    warn_if_different,
+)
 from ..util.argument_validation import argument_validation
 
 LOGGER = logging.getLogger(__name__)
@@ -163,3 +172,67 @@ class Island(EvolutionaryOptimizer):
 
         for indv in population:
             indv.fit_set = False
+
+    def _template_individual(self):
+        if self.population:
+            return self.population[0]
+        return self._generator()
+
+    def _pack_state(self, prefix):
+        state, arrays = super()._pack_state(prefix)
+        pop_state, pop_arrays = pack_individuals(self.population, f"{prefix}.population")
+        diag_state, diag_arrays = pack_diagnostics(
+            self._ea.diagnostics, f"{prefix}.diagnostics"
+        )
+        state.update(
+            {
+                "population": pop_state,
+                "diagnostics": diag_state,
+                "fitness_evaluation_count": int(self._ea.evaluation.eval_count),
+                "evolutionary_algorithm": type_name(self._ea),
+                "fitness_function": type_name(self._ea.evaluation.fitness_function),
+            }
+        )
+        arrays.update(pop_arrays)
+        arrays.update(diag_arrays)
+        return state, arrays
+
+    def _unpack_state(self, state, arrays, prefix):
+        warn_if_different(
+            "evolutionary algorithm",
+            get_value(state, "evolutionary_algorithm", str),
+            type_name(self._ea),
+        )
+        warn_if_different(
+            "fitness function",
+            get_value(state, "fitness_function", str),
+            type_name(self._ea.evaluation.fitness_function),
+        )
+        pop_state = get_value(state, "population", dict)
+        warn_if_different(
+            "population size", get_value(pop_state, "count", int), len(self.population)
+        )
+        template = self._template_individual()
+        population = unpack_individuals(
+            pop_state, arrays, f"{prefix}.population", template, self._input_dimension()
+        )
+        restore_diagnostics = unpack_diagnostics(
+            self._ea.diagnostics,
+            get_value(state, "diagnostics", dict),
+            arrays,
+            f"{prefix}.diagnostics",
+        )
+        eval_count = get_value(state, "fitness_evaluation_count", int, minimum=0)
+        restore_base = super()._unpack_state(state, arrays, prefix)
+
+        def restore():
+            restore_base()
+            restore_diagnostics()
+            self.population = population
+            self._ea.evaluation.eval_count = eval_count
+
+        return restore
+
+    def _input_dimension(self):
+        component_generator = getattr(self._generator, "component_generator", None)
+        return getattr(component_generator, "input_x_dimension", None)

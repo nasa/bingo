@@ -67,6 +67,47 @@ Evolution minimizes **loss**. Expression ``score`` is higher-is-better, while
 ``loss`` is lower-is-better. Existing AGraph/Equation instances and checkpoints
 cannot be loaded by this version; there is no checkpoint migration path.
 
+Checkpoints
+-----------
+
+Checkpoints are data-only NumPy ``.npz`` files instead of pickle files.  They
+store the evolutionary state (populations, hall of fame, fitness values, ages,
+convergence bookkeeping, evaluation counts and EA diagnostics) but no code,
+custom callables, training data or random number generator state.  They are
+read with ``allow_pickle=False``, so loading does not unpickle data from the
+file.  Restored arrays and AGraph command stacks are validated before use, but
+treat checkpoints from untrusted sources with care: for example, a crafted file
+can still require large amounts of memory to read.
+
+Restoring a checkpoint requires rebuilding the optimizer in your own script
+(fitness function, generators, evolutionary algorithm, island, archipelago)
+and then loading the state into it:
+
+.. code-block:: python
+
+    archipelago = build_archipelago()  # same configuration as the original run
+    archipelago.load_from_file("checkpoint_100.npz")
+    archipelago.evolve_until_convergence(...)
+
+``load_evolutionary_optimizer_from_file`` and
+``load_parallel_archipelago_from_file`` have been removed; use the optimizer's
+``load_from_file`` method (called on every MPI process for
+``ParallelArchipelago``).  Checkpoint files written by ``evolve_until_convergence``
+now end in ``.npz``.  Compatible configuration differences (e.g., population
+size) issue a ``CheckpointWarning``; incompatible ones (e.g., a different
+number of islands in a ``SerialArchipelago`` or a different chromosome type)
+raise a ``CheckpointError``.  AGraph checkpoints can be restored with either
+the Python or the C++ backend, whichever wrote them.  Restoring AGraph
+individuals that reference input variables requires an input dimension from
+the rebuilt optimizer (an ``AGraphGenerator``'s ``component_generator``);
+otherwise a ``CheckpointError`` is raised.  Pickle-based checkpoints from
+earlier versions are rejected.
+
+When a ``ParallelArchipelago`` checkpoint is restored with a different number
+of MPI processes, the existing behavior is kept: islands are reused cyclically
+(more processes) or the extra islands are dropped (fewer processes), and a
+``CheckpointWarning`` is issued.
+
 Backends
 --------
 

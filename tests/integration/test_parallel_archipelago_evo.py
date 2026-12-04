@@ -16,7 +16,7 @@ from bingo.evaluation.fitness_function import FitnessFunction
 
 try:
     from bingo.evolutionary_optimizers.parallel_archipelago \
-        import ParallelArchipelago, load_parallel_archipelago_from_file
+        import ParallelArchipelago
     PAR_ARCH_LOADED = True
 except ImportError:
     PAR_ARCH_LOADED = False
@@ -58,6 +58,10 @@ def mutation_function():
 
 @pytest.fixture
 def evol_alg():
+    return _evol_alg()
+
+
+def _evol_alg():
     crossover = SinglePointCrossover()
     mutation = SinglePointMutation(mutation_function)
     selection = Tournament(SELECTION_SIZE)
@@ -79,6 +83,12 @@ def one_island(evol_alg):
     generator = MultipleValueChromosomeGenerator(generate_one,
                                                  VALUE_LIST_SIZE)
     return Island(evol_alg, generator, POP_SIZE)
+
+
+def _one_island():
+    generator = MultipleValueChromosomeGenerator(generate_one,
+                                                 VALUE_LIST_SIZE)
+    return Island(_evol_alg(), generator, POP_SIZE)
 
 
 @pytest.fixture
@@ -163,17 +173,15 @@ def test_fitness_eval_count(one_island, sync_freq, non_blocking):
 @pytest.mark.skipif(not PAR_ARCH_LOADED,
                     reason="ParallelArchipelago import failure. "
                            "Likely due to an import error of mpi4py.")
-def test_dump_then_load(one_island):
+def test_dump_then_load(one_island, tmp_path):
     archipelago = ParallelArchipelago(one_island)
     archipelago.evolve(1)
-    file_name = "testing_pa_dump_and_load.pkl"
+    file_name = str(tmp_path / "testing_pa_dump_and_load.npz")
     archipelago.dump_to_file(file_name)
     archipelago.evolve(1)
-    archipelago = \
-        load_parallel_archipelago_from_file(file_name)
+    archipelago = ParallelArchipelago(_one_island())
+    archipelago.load_from_file(file_name)
 
     assert 1 == archipelago.generational_age
     archipelago.evolve(1)
     assert 2 == archipelago.generational_age
-
-    os.remove(file_name)

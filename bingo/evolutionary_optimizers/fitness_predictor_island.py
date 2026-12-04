@@ -24,6 +24,17 @@ from ..evolutionary_algorithms.generalized_crowding import (
     GeneralizedCrowdingEA,
 )
 from .island import Island
+from .checkpoint import (
+    CheckpointError,
+    error_if_different,
+    get_array,
+    get_value,
+    pack_hall_of_fame,
+    pack_individuals,
+    unpack_hall_of_fame,
+    unpack_individuals,
+    warn_if_different,
+)
 from ..chromosomes.multiple_values import (
     MultipleValueChromosomeGenerator,
     SinglePointCrossover,
@@ -136,6 +147,7 @@ class FitnessPredictorIsland(Island):
         )
 
         self._predictor_island = self._make_predictor_island()
+        self._active_predictor_values = None
         self._update_to_use_best_fitness_predictor()
 
     @property
@@ -216,6 +228,7 @@ class FitnessPredictorIsland(Island):
 
     def _update_to_use_best_fitness_predictor(self):
         best_predictor = self._predictor_island.get_best_individual()
+        self._active_predictor_values = list(best_predictor.values)
         best_subset_data = self._full_training_data[best_predictor.values]
         self._fitness_function.training_data = best_subset_data
 
@@ -285,3 +298,96 @@ class FitnessPredictorIsland(Island):
             self._predictor_fitness_function.get_true_fitness_for_trainer(best_indv)
         )
         return best_indv
+
+    def _pack_state(self, prefix):
+        # pylint: disable=protected-access
+        state, arrays = super()._pack_state(prefix)
+        pred_fit = self._predictor_fitness_function
+        predictor_state, predictor_arrays = self._predictor_island._pack_state(
+            f"{prefix}.predictor_island"
+        )
+        trainer_state, trainer_arrays = pack_individuals(
+            pred_fit._trainers, f"{prefix}.trainers"
+        )
+        hof_state, hof_arrays = pack_hall_of_fame(
+            self._hof_w_predicted_fitness, f"{prefix}.predicted_hall_of_fame"
+        )
+        state.update(
+            {
+                "full_data_size": int(self._full_data_size),
+                "predictor_size": int(self._predictor_size),
+                "predictor_island": predictor_state,
+                "trainers": trainer_state,
+                "next_trainer_to_update": int(pred_fit._next_trainer_to_update),
+                "point_eval_count": int(pred_fit.point_eval_count),
+                "predicted_hall_of_fame": hof_state,
+            }
+        )
+        arrays.update(predictor_arrays)
+        arrays.update(trainer_arrays)
+        arrays.update(hof_arrays)
+        arrays[f"{prefix}.trainer_true_fitness"] = np.array(
+            pred_fit._true_fitness_for_trainers, dtype=np.float64
+        )
+        arrays[f"{prefix}.active_predictor_values"] = np.array(
+            self._active_predictor_values, dtype=np.int64
+        )
+        return state, arrays
+
+    def _unpack_state(self, state, arrays, prefix):
+        # pylint: disable=protected-access
+        error_if_different(
+            "training data size",
+            get_value(state, "full_data_size", int),
+            self._full_data_size,
+        )
+        warn_if_different(
+            "fitness predictor size",
+            get_value(state, "predictor_size", int),
+            self._predictor_size,
+        )
+        trainer_state = get_value(state, "trainers", dict)
+        warn_if_different(
+            "trainer population size",
+            get_value(trainer_state, "count", int),
+            self._trainer_population_size,
+        )
+        trainers = unpack_individuals(
+            trainer_state, arrays, f"{prefix}.trainers", self._template_individual()
+        )
+        if not trainers:
+            raise CheckpointError("Checkpoint has no fitness predictor trainers")
+        true_fitness = get_array(
+            arrays, f"{prefix}.trainer_true_fitness", "f", (len(trainers),)
+        )
+        next_trainer = get_value(state, "next_trainer_to_update", int)
+        if not 0 <= next_trainer < len(trainers):
+            raise CheckpointError("Checkpoint trainer index is out of range")
+        active_values = get_array(
+            arrays, f"{prefix}.active_predictor_values", "iu", (None,)
+        )
+        if np.any(active_values < 0) or np.any(active_values >= self._full_data_size):
+            raise CheckpointError("Checkpoint fitness predictor indices are out of range")
+
+        self._predictor_island._unpack_state(
+            get_value(state, "predictor_island", dict),
+            arrays,
+            f"{prefix}.predictor_island",
+        )
+        super()._unpack_state(state, arrays, prefix)
+        unpack_hall_of_fame(
+            self._hof_w_predicted_fitness,
+            get_value(state, "predicted_hall_of_fame", dict, allow_none=True),
+            arrays,
+            f"{prefix}.predicted_hall_of_fame",
+            self._template_individual(),
+        )
+        pred_fit = self._predictor_fitness_function
+        pred_fit._trainers = trainers
+        pred_fit._true_fitness_for_trainers = [float(f) for f in true_fitness]
+        pred_fit._next_trainer_to_update = next_trainer
+        pred_fit.point_eval_count = get_value(state, "point_eval_count", int)
+        self._active_predictor_values = active_values.tolist()
+        self._fitness_function.training_data = self._full_training_data[
+            self._active_predictor_values
+        ]

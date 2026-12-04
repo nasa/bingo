@@ -10,7 +10,6 @@ import numpy as np
 from datetime import timedelta
 from bingo.evolutionary_optimizers.evolutionary_optimizer import (
     EvolutionaryOptimizer,
-    load_evolutionary_optimizer_from_file,
     _format_elapsed_time,
 )
 from bingo.stats.hall_of_fame import HallOfFame
@@ -269,17 +268,17 @@ def test_hof_update(mocker):
         assert called_with_population[0].fitness == 1.0
 
 
-def test_dump_then_load(converging_eo):
+def test_dump_then_load(converging_eo, tmp_path):
+    file_name = str(tmp_path / "testing_dump_and_load.npz")
     converging_eo.evolve(1)
-    converging_eo.dump_to_file("testing_dump_and_load.pkl")
+    converging_eo.dump_to_file(file_name)
     converging_eo.evolve(1)
-    converging_eo = load_evolutionary_optimizer_from_file("testing_dump_and_load.pkl")
+    converging_eo = DummyEO(0.5)
+    converging_eo.load_from_file(file_name)
 
     assert 1 == converging_eo.generational_age
     converging_eo.evolve(1)
     assert 2 == converging_eo.generational_age
-
-    os.remove("testing_dump_and_load.pkl")
 
 
 def test_dynamic_checkpointing(converging_eo):
@@ -291,7 +290,7 @@ def test_dynamic_checkpointing(converging_eo):
         checkpoint_base_name="test_dynamic_checkpoint",
     )
     for i in range(4):
-        expected_file_name = "test_dynamic_checkpoint_{}.pkl".format(i)
+        expected_file_name = "test_dynamic_checkpoint_{}.npz".format(i)
         assert os.path.isfile(expected_file_name)
         os.remove(expected_file_name)
 
@@ -307,7 +306,7 @@ def test_limited_checkpoint_num(converging_eo):
     )
 
     for i in range(4):
-        expected_file_name = "test_limited_checkpoint_num_{}.pkl".format(i)
+        expected_file_name = "test_limited_checkpoint_num_{}.npz".format(i)
         if i < 2:
             assert not os.path.isfile(expected_file_name)
         else:

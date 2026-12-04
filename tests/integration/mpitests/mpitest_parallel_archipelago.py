@@ -2,11 +2,12 @@
 # pylint: disable=redefined-outer-name
 # pylint: disable=missing-docstring
 from unittest.mock import Mock
+import json
 import os
+import warnings
 
 from mpi4py import MPI
 import numpy as np
-import dill
 
 from mpitest_util import mpi_assert_true, mpi_assert_equal, \
     mpi_assert_mean_near, mpi_assert_exactly_n_false, run_t_in_module
@@ -19,7 +20,10 @@ from bingo.evolutionary_algorithms.mu_plus_lambda import MuPlusLambda
 from bingo.selection.tournament import Tournament
 from bingo.evaluation.evaluation import Evaluation
 from bingo.evolutionary_optimizers.parallel_archipelago \
-    import ParallelArchipelago, load_parallel_archipelago_from_file
+    import ParallelArchipelago
+from bingo.evolutionary_optimizers.checkpoint import CheckpointError, \
+    CheckpointWarning
+from bingo.stats.hall_of_fame import HallOfFame
 
 POP_SIZE = 5
 SELECTION_SIZE = 10
@@ -167,14 +171,27 @@ def test_convergence():
     return mpi_assert_true(result.success)
 
 
+def _shared_file_name(base):
+    return f"{base}_{COMM.bcast(os.getpid(), root=0)}.npz"
+
+
+def _load_quietly(archipelago, file_name):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", CheckpointWarning)
+        archipelago.load_from_file(file_name)
+
+
 def test_dump_then_load_equal_procs():
     island = num_island(COMM_RANK)
     archipelago = ParallelArchipelago(island, sync_frequency=10,
                                        non_blocking=True)
-    file_name = "testing_pa_dump_and_load_eq.pkl"
+    file_name = _shared_file_name("testing_pa_dump_and_load_eq")
     archipelago.dump_to_file(file_name)
-    archipelago = \
-        load_parallel_archipelago_from_file(file_name)
+    archipelago = ParallelArchipelago(num_island(COMM_SIZE + 5))
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", CheckpointWarning)
+        archipelago.load_from_file(file_name)
+    COMM.barrier()
     if COMM_RANK == 0:
         os.remove(file_name)
 
@@ -186,11 +203,12 @@ def test_dump_then_load_more_procs():
     island = num_island(COMM_RANK)
     archipelago = ParallelArchipelago(island, sync_frequency=10,
                                        non_blocking=True)
-    file_name = "testing_pa_dump_and_load_gt.pkl"
+    file_name = _shared_file_name("testing_pa_dump_and_load_gt")
     archipelago.dump_to_file(file_name)
-    _remove_proc_from_pickle(file_name)
-    archipelago = \
-        load_parallel_archipelago_from_file(file_name)
+    _reorder_checkpoint_islands(file_name, list(range(1, COMM_SIZE)))
+    archipelago = ParallelArchipelago(num_island(COMM_SIZE + 5))
+    _load_quietly(archipelago, file_name)
+    COMM.barrier()
     if COMM_RANK == 0:
         os.remove(file_name)
 
@@ -201,24 +219,17 @@ def test_dump_then_load_more_procs():
     return mpi_assert_equal(origin_proc, expected_origin)
 
 
-def _remove_proc_from_pickle(file_name):
-    if COMM_RANK == 0:
-        with open(file_name, "rb") as pkl_file:
-            par_arch_list = dill.load(pkl_file)
-        par_arch_list.pop(0)
-        with open(file_name, "wb") as pkl_file:
-            dill.dump(par_arch_list, pkl_file, protocol=dill.HIGHEST_PROTOCOL)
-
-
 def test_dump_then_load_less_procs():
     island = num_island(COMM_RANK)
     archipelago = ParallelArchipelago(island, sync_frequency=10,
                                        non_blocking=True)
-    file_name = "testing_pa_dump_and_load_lt.pkl"
+    file_name = _shared_file_name("testing_pa_dump_and_load_lt")
     archipelago.dump_to_file(file_name)
-    _add_proc_to_pickle(file_name)
-    archipelago = \
-        load_parallel_archipelago_from_file(file_name)
+    _reorder_checkpoint_islands(file_name,
+                                list(range(1, COMM_SIZE)) + [0, 1])
+    archipelago = ParallelArchipelago(num_island(COMM_SIZE + 5))
+    _load_quietly(archipelago, file_name)
+    COMM.barrier()
     if COMM_RANK == 0:
         os.remove(file_name)
 
@@ -227,14 +238,83 @@ def test_dump_then_load_less_procs():
     return mpi_assert_equal(origin_proc, expected_origin)
 
 
-def _add_proc_to_pickle(file_name):
+def _reorder_checkpoint_islands(file_name, island_order):
+    """Rewrite a checkpoint so that it holds the given original islands"""
     if COMM_RANK == 0:
-        with open(file_name, "rb") as pkl_file:
-            par_arch_list = dill.load(pkl_file)
-        par_arch_list += par_arch_list[:2]
-        par_arch_list.pop(0)
-        with open(file_name, "wb") as pkl_file:
-            dill.dump(par_arch_list, pkl_file, protocol=dill.HIGHEST_PROTOCOL)
+        with np.load(file_name, allow_pickle=False) as npz_file:
+            arrays = {key: npz_file[key] for key in npz_file.files}
+        metadata = json.loads(str(arrays.pop("metadata")[()]))
+        old_islands = metadata["state"]["islands"]
+        metadata["state"]["islands"] = [old_islands[i] for i in island_order]
+        new_arrays = {"metadata": np.array(json.dumps(metadata))}
+        for key, value in arrays.items():
+            if not key.startswith("optimizer.island"):
+                new_arrays[key] = value
+        for new_index, old_index in enumerate(island_order):
+            old_prefix = f"optimizer.island{old_index}."
+            for key, value in arrays.items():
+                if key.startswith(old_prefix):
+                    new_key = f"optimizer.island{new_index}." + \
+                        key[len(old_prefix):]
+                    new_arrays[new_key] = value
+        with open(file_name, "wb") as npz_file:
+            np.savez(npz_file, **new_arrays)
+    COMM.barrier()
+
+
+def test_dump_then_load_preserves_state():
+    island = num_island(COMM_RANK, pop_size=COMM_RANK + 3)
+    archipelago = ParallelArchipelago(island, hall_of_fame=HallOfFame(4),
+                                       non_blocking=False)
+    archipelago.evolve(3)
+    archipelago.evolve_until_convergence(4, -1.0, convergence_check_frequency=2)
+    file_name = _shared_file_name("testing_pa_full_state")
+    archipelago.dump_to_file(file_name)
+    expected = _parallel_state(archipelago)
+
+    restored = ParallelArchipelago(num_island(COMM_RANK + 7),
+                                   hall_of_fame=HallOfFame(4),
+                                   non_blocking=False)
+    _load_quietly(restored, file_name)
+    actual = _parallel_state(restored)
+    restored.evolve(2)
+    continued = restored.generational_age == expected[0] + 2
+    COMM.barrier()
+    if COMM_RANK == 0:
+        os.remove(file_name)
+    return mpi_assert_true(actual == expected and continued)
+
+
+def _parallel_state(archipelago):
+    island = archipelago.island
+    return (archipelago.generational_age,
+            archipelago._fitness_improvement_age,
+            archipelago._best_fitness,
+            archipelago.get_fitness_evaluation_count(),
+            list(archipelago.get_ea_diagnostic_info().get_log_stats()),
+            island.generational_age,
+            [(i.values, i.fitness, i.genetic_age, i.fit_set)
+             for i in island.population],
+            [(i.values, i.fitness) for i in island.hall_of_fame],
+            [(i.values, i.fitness) for i in archipelago.hall_of_fame])
+
+
+def test_load_rejects_pickle_on_all_procs():
+    file_name = _shared_file_name("testing_pa_legacy")
+    if COMM_RANK == 0:
+        with open(file_name, "wb") as legacy_file:
+            legacy_file.write(b"\x80\x05legacy pickle")
+    COMM.barrier()
+    archipelago = ParallelArchipelago(num_island(COMM_RANK))
+    try:
+        archipelago.load_from_file(file_name)
+        raised = False
+    except CheckpointError:
+        raised = True
+    COMM.barrier()
+    if COMM_RANK == 0:
+        os.remove(file_name)
+    return mpi_assert_true(raised)
 
 
 def test_stale_checkpoint_removal():
@@ -243,13 +323,13 @@ def test_stale_checkpoint_removal():
     archipelago.evolve_until_convergence(3, -1.0, num_checkpoints=1,
                                          checkpoint_base_name="stale_check")
     COMM.barrier()
-    correct_files = [not os.path.isfile("stale_check_0.pkl"),
-                     not os.path.isfile("stale_check_1.pkl"),
-                     not os.path.isfile("stale_check_2.pkl"),
-                     os.path.isfile("stale_check_3.pkl")]
+    correct_files = [not os.path.isfile("stale_check_0.npz"),
+                     not os.path.isfile("stale_check_1.npz"),
+                     not os.path.isfile("stale_check_2.npz"),
+                     os.path.isfile("stale_check_3.npz")]
     COMM.barrier()
     if COMM_RANK == 0:
-        os.remove("stale_check_3.pkl")
+        os.remove("stale_check_3.npz")
     return mpi_assert_true(all(correct_files))
 
 

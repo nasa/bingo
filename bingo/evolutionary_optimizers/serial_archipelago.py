@@ -9,6 +9,7 @@ import logging
 import numpy as np
 
 from .archipelago import Archipelago
+from .checkpoint import error_if_different, get_value
 from ..util.log import DETAILED_INFO
 
 LOGGER = logging.getLogger(__name__)
@@ -139,3 +140,25 @@ class SerialArchipelago(Archipelago):
             island.update_hall_of_fame()
         potential_members = [h for i in self.islands for h in i.hall_of_fame]
         return potential_members
+
+    def _template_individual(self):
+        # pylint: disable=protected-access
+        return self.islands[0]._template_individual()
+
+    def _pack_state(self, prefix):
+        state, arrays = super()._pack_state(prefix)
+        state["islands"] = []
+        for i, island in enumerate(self.islands):
+            # pylint: disable=protected-access
+            island_state, island_arrays = island._pack_state(f"{prefix}.island{i}")
+            state["islands"].append(island_state)
+            arrays.update(island_arrays)
+        return state, arrays
+
+    def _unpack_state(self, state, arrays, prefix):
+        island_states = get_value(state, "islands", list)
+        error_if_different("number of islands", len(island_states), len(self.islands))
+        super()._unpack_state(state, arrays, prefix)
+        for i, (island, island_state) in enumerate(zip(self.islands, island_states)):
+            # pylint: disable=protected-access
+            island._unpack_state(island_state, arrays, f"{prefix}.island{i}")

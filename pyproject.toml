@@ -23,7 +23,6 @@ dynamic = ["version"]
 dependencies = [
     "numpy",
     "scipy",
-    "dill",
     "sympy",
     "scikit-learn",
     "pybind11[global]",
@@ -43,7 +42,7 @@ Repository = "https://github.com/nasa/bingo"
 
 [project.optional-dependencies]
 evidence = ["smcpy"]
-MPI = ["mpi4py>=4.0"]
+MPI = ["mpi4py>=4.0", "dill"]
 ONNX = ["onnx"]
 TESTS = [
     "pytest",

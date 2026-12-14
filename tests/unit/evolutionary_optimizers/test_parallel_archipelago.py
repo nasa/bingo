@@ -7,7 +7,7 @@ from collections import namedtuple
 
 try:
     from bingo.evolutionary_optimizers.parallel_archipelago \
-        import ParallelArchipelago, load_parallel_archipelago_from_file
+        import ParallelArchipelago
     PAR_ARCH_LOADED = True
 except ImportError:
     PAR_ARCH_LOADED = False

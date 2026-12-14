@@ -10,13 +10,21 @@ import os
 import logging
 from datetime import datetime
 
-import dill
-
 from ..util.argument_validation import argument_validation
 from ..util.log import INFO, DETAILED_INFO
 from .checkpoint_controller import CheckpointController
+from .checkpoint import (
+    error_if_different,
+    get_value,
+    pack_hall_of_fame,
+    read_checkpoint,
+    type_name,
+    unpack_hall_of_fame,
+    write_checkpoint,
+)
 
 LOGGER = logging.getLogger(__name__)
+CHECKPOINT_PREFIX = "optimizer"
 STATS_LOGGER = logging.LoggerAdapter(LOGGER, extra={"stats": True})
 DIAGNOSTICS_LOGGER = logging.LoggerAdapter(LOGGER, extra={"diagnostics": True})
 
@@ -277,7 +285,7 @@ class EvolutionaryOptimizer(metaclass=ABCMeta):
             self._previous_checkpoints = []
 
         if checkpoint_base_name is not None:
-            checkpoint_file_name = f"{checkpoint_base_name}_{self.generational_age}.pkl"
+            checkpoint_file_name = f"{checkpoint_base_name}_{self.generational_age}.npz"
             self.dump_to_file(checkpoint_file_name)
             if num_checkpoints is not None:
                 self._previous_checkpoints.append(checkpoint_file_name)
@@ -517,34 +525,107 @@ class EvolutionaryOptimizer(metaclass=ABCMeta):
         raise NotImplementedError
 
     def dump_to_file(self, filename):
-        """Dump the evolutionary_optimizers object to a pickle file
+        """Save the evolutionary state to a data-only checkpoint file
+
+        The checkpoint is a NumPy ``.npz`` archive containing populations,
+        hall of fame, fitness values, ages, convergence bookkeeping,
+        evaluation counts and EA diagnostics.  Code, callables, training data
+        and random number generator state are not written.
 
         Parameters
         ----------
         filename : str
-            the name of the pickle file to dump
+            the name of the checkpoint file (written exactly as given)
         """
         LOGGER.log(INFO, "Saving checkpoint: %s", filename)
-        with open(filename, "wb") as dump_file:
-            dill.dump(self, dump_file, protocol=dill.HIGHEST_PROTOCOL)
+        state, arrays = self._pack_state(CHECKPOINT_PREFIX)
+        write_checkpoint(filename, {"state": state}, arrays)
         LOGGER.log(DETAILED_INFO, "Saved successfully")
 
+    def load_from_file(self, filename):
+        """Restore evolutionary state from a checkpoint file
 
-def load_evolutionary_optimizer_from_file(filename):
-    """Load an evolutionary_optimizers object from a pickle file
+        The optimizer must be rebuilt by the user with the same configuration
+        (fitness function, generators, evolutionary algorithm, etc.) as the
+        one which wrote the checkpoint.  Compatible configuration differences
+        produce a `CheckpointWarning`; incompatible ones raise a
+        `CheckpointError`.  The checkpoint is fully validated before the
+        optimizer is modified, so a failed load leaves it unchanged.  Random
+        number generator state is not restored.
 
-    Parameters
-    ----------
-    filename : str
-        the name of the pickle file to load
+        Parameters
+        ----------
+        filename : str
+            the name of a checkpoint file written by `dump_to_file`
+        """
+        LOGGER.log(INFO, "Loading checkpoint file: %s", filename)
+        metadata, arrays = read_checkpoint(filename)
+        state = get_value(metadata, "state", dict)
+        error_if_different("optimizer type", get_value(state, "type", str), type_name(self))
+        restore = self._unpack_state(state, arrays, CHECKPOINT_PREFIX)
+        restore()
+        LOGGER.log(DETAILED_INFO, "Loaded successfully")
 
-    Returns
-    -------
-    str :
-        an evolutionary optimizer
-    """
-    LOGGER.log(INFO, "Loading checkpoint file: %s", filename)
-    with open(filename, "rb") as load_file:
-        ev_opt = dill.load(load_file)
-    LOGGER.log(DETAILED_INFO, "Loaded successfully")
-    return ev_opt
+    def _pack_state(self, prefix):
+        """Collect the evolutionary state for a checkpoint
+
+        Parameters
+        ----------
+        prefix : str
+            prefix for the keys of state arrays
+
+        Returns
+        -------
+        dict :
+            JSON-serializable scalar state and configuration description
+        dict of str: numpy.ndarray :
+            state arrays
+        """
+        hof_state, arrays = pack_hall_of_fame(self.hall_of_fame, f"{prefix}.hall_of_fame")
+        best_fitness = None if self._best_fitness is None else float(self._best_fitness)
+        state = {
+            "type": type_name(self),
+            "generational_age": int(self.generational_age),
+            "fitness_improvement_age": int(self._fitness_improvement_age),
+            "best_fitness": best_fitness,
+            "hall_of_fame": hof_state,
+        }
+        return state, arrays
+
+    def _unpack_state(self, state, arrays, prefix):
+        """Validate evolutionary state collected by `_pack_state`
+
+        Nothing is modified here.  Returns a callable that restores the
+        validated state into this optimizer and cannot fail.
+        """
+        error_if_different("optimizer type", get_value(state, "type", str), type_name(self))
+        hof_state = get_value(state, "hall_of_fame", dict, allow_none=True)
+        template = None
+        if self.hall_of_fame is not None and hof_state is not None:
+            template = self._template_individual()
+        restore_hof = unpack_hall_of_fame(
+            self.hall_of_fame, hof_state, arrays, f"{prefix}.hall_of_fame", template,
+            self._input_dimension(),
+        )
+        generational_age = get_value(state, "generational_age", int, minimum=0)
+        improvement_age = get_value(state, "fitness_improvement_age", int, minimum=0)
+        best_fitness = get_value(state, "best_fitness", float, allow_none=True)
+
+        def restore():
+            restore_hof()
+            self.generational_age = generational_age
+            self._fitness_improvement_age = improvement_age
+            self._best_fitness = best_fitness
+
+        return restore
+
+    def _input_dimension(self):
+        """Number of input variables of the evolved individuals, if known"""
+        return None
+
+    def _template_individual(self):
+        """An individual of the type this optimizer evolves (used to restore
+        checkpointed individuals)"""
+        raise NotImplementedError(
+            f"{type(self).__name__} does not support restoring individuals"
+        )

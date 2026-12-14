@@ -11,8 +11,8 @@ class CustomRegression(_ExpressionRegressionObjective):
     """Fit Expressions with a selected fitter and rank them with a scalar loss.
 
     Fitter, measure, and loss callables may be any compatible Python callable
-    during serial evaluation. Multiprocessing evaluation and checkpointing
-    require those callables to be pickleable.
+    during serial evaluation. Multiprocessing evaluation requires those
+    callables to be pickleable.
 
     Parameters
     ----------

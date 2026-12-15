@@ -12,12 +12,12 @@ from datetime import datetime
 import logging
 
 import numpy as np
-import dill
 
 try:
+    import dill
     from mpi4py import MPI
 except ModuleNotFoundError as error:
-    if error.name != "mpi4py":
+    if error.name not in ("dill", "mpi4py"):
         raise
     raise ImportError(
         "ParallelArchipelago requires the MPI extra. "

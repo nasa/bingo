@@ -7,11 +7,16 @@ import sys
 import pytest
 
 
-class _BlockMpi4py(importlib.abc.MetaPathFinder):
+class _BlockModule(importlib.abc.MetaPathFinder):
+    def __init__(self, blocked):
+        self._blocked = blocked
+
     def find_spec(self, fullname, _path=None, _target=None):
-        """Report mpi4py as unavailable while allowing all other imports."""
-        if fullname == "mpi4py":
-            raise ModuleNotFoundError("No module named 'mpi4py'", name="mpi4py")
+        """Report one module as unavailable while allowing all other imports."""
+        if fullname == self._blocked:
+            raise ModuleNotFoundError(
+                f"No module named '{self._blocked}'", name=self._blocked
+            )
 
 
 def test_serial_imports_do_not_require_mpi4py():
@@ -23,11 +28,12 @@ def test_serial_imports_do_not_require_mpi4py():
     assert not log.USING_MPI
 
 
-def test_parallel_archipelago_missing_mpi_extra_is_actionable(monkeypatch):
+@pytest.mark.parametrize("blocked", ["mpi4py", "dill"])
+def test_parallel_archipelago_missing_mpi_extra_is_actionable(monkeypatch, blocked):
     """The parallel module directs users to the MPI optional dependency."""
-    monkeypatch.setattr(sys, "meta_path", [_BlockMpi4py(), *sys.meta_path])
+    monkeypatch.setattr(sys, "meta_path", [_BlockModule(blocked), *sys.meta_path])
     for module_name in tuple(sys.modules):
-        if module_name == "mpi4py" or module_name.startswith("mpi4py."):
+        if module_name == blocked or module_name.startswith(f"{blocked}."):
             monkeypatch.delitem(sys.modules, module_name)
     monkeypatch.delitem(
         sys.modules,

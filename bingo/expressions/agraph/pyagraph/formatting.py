@@ -174,7 +174,8 @@ def _needs_parens(child_op, parent_op, position, eq_format):
     eq_format : str
         ``"console"`` or ``"latex"``.
     """
-    # Terminals and function-style ops never need wrapping.
+    # Terminals and function-style ops never need wrapping here (negative
+    # numbers are handled by _is_negative_power_base).
     if child_op not in _BINARY_PRECEDENCE:
         return False
 
@@ -219,9 +220,24 @@ def _needs_parens(child_op, parent_op, position, eq_format):
     return True
 
 
+def _is_negative_power_base(child_str, child_op, parent_op, position):
+    """Whether the child is a negative number being raised to a power.
+
+    Negation binds more loosely than exponentiation, so ``(-2.0)**X0`` must
+    not be written as ``-2.0**X0``.
+    """
+    return (
+        child_op in (CONSTANT, INTEGER)
+        and child_str.startswith("-")
+        and (position == "base" or (position == "left" and parent_op == POWER))
+    )
+
+
 def _wrap(child_str, child_op, parent_op, position, eq_format):
     """Return *child_str* wrapped in ``(…)`` if needed."""
-    if _needs_parens(child_op, parent_op, position, eq_format):
+    if _needs_parens(
+        child_op, parent_op, position, eq_format
+    ) or _is_negative_power_base(child_str, child_op, parent_op, position):
         return f"({child_str})"
     return child_str
 

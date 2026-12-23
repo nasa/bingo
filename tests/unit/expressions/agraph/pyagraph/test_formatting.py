@@ -285,6 +285,36 @@ class TestConsolePrecedence:
         )
         assert get_formatted_string("console", stack, (), ()) == "X0**2"
 
+    @pytest.mark.parametrize(
+        "eq_format, expected",
+        [("console", "(-2.5)**X0"), ("latex", "{(-2.5)}^{ X0 }")],
+    )
+    def test_power_of_negative_constant(self, eq_format, expected):
+        """(-2.5)**X0  (not -2.5**X0, which means -(2.5**X0))"""
+        stack = np.array(
+            [[CONSTANT, 0, 0], [VARIABLE, 0, 0], [POWER, 0, 1]],
+            dtype=np.uint8,
+        )
+        assert get_formatted_string(eq_format, stack, (-2.5,), ()) == expected
+
+    @pytest.mark.parametrize("operator, exponent", [(SQUARE, 2), (CUBE, 3)])
+    def test_square_and_cube_of_negative_number(self, operator, exponent):
+        for terminal, consts, ints, text in [
+            (CONSTANT, (-2.5,), (), "-2.5"),
+            (INTEGER, (), (-2,), "-2"),
+        ]:
+            stack = np.array([[terminal, 0, 0], [operator, 0, 0]], dtype=np.uint8)
+            s = get_formatted_string("console", stack, consts, ints)
+            assert s == f"({text})**{exponent}"
+
+    def test_negative_exponent_is_not_wrapped(self):
+        """X0**-2.5"""
+        stack = np.array(
+            [[VARIABLE, 0, 0], [CONSTANT, 0, 0], [POWER, 0, 1]],
+            dtype=np.uint8,
+        )
+        assert get_formatted_string("console", stack, (-2.5,), ()) == "X0**-2.5"
+
     def test_square_of_sum(self):
         """(X0 + X1)**2"""
         stack = np.array(

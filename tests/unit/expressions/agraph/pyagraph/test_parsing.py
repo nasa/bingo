@@ -2,7 +2,9 @@
 
 import numpy as np
 import pytest
+import sympy
 
+from bingo.expressions.agraph.pyagraph.evaluation import evaluate
 from bingo.expressions.agraph.pyagraph.operators import (
     VARIABLE,
     CONSTANT,
@@ -112,6 +114,80 @@ class TestComplexExpressions:
         assert cmd[-1, 0] == MULTIPLICATION
 
 
+class TestUnaryMinus:
+    """Negation binds tighter than * and /, but looser than powers."""
+
+    @staticmethod
+    def _evaluate(eq_string):
+        cmd, consts, ints = eq_string_to_command_array_and_constants(eq_string)
+        x = np.array([[2.0, 3.0]])
+        return float(np.ravel(evaluate(cmd, x, consts, ints))[0])
+
+    @pytest.mark.parametrize(
+        "eq_string, expected",
+        [
+            ("X_0/-X_1", -2 / 3),
+            ("X_0/- X_1", -2 / 3),
+            ("X_0/--X_1", 2 / 3),
+            ("X_0/-sin(X_1)", -2 / np.sin(3)),
+            ("X_0/-(X_1 + 1)", -2 / 4),
+            ("X_0/-X_1*X_0", -4 / 3),
+            ("X_0**-X_1", 2**-3),
+            ("X_0**-X_1*X_1", 2**-3 * 3),
+            ("X_0**-X_1**X_0", 2 ** -(3**2)),
+            ("2**-X_0", 2**-2),
+        ],
+    )
+    def test_negation_after_operator(self, eq_string, expected):
+        assert self._evaluate(eq_string) == pytest.approx(expected)
+
+    @pytest.mark.parametrize(
+        "eq_string, expected",
+        [
+            ("-2**2", -4),
+            ("-2.0**X_0", -4),
+            ("X_0/-2**2", -1 / 2),
+            ("X_0**-2**2", 2**-4),
+            ("-X_0**2", -4),
+            ("(-2)**2", 4),
+            ("(-2.0)**X_0", 4),
+        ],
+    )
+    def test_power_binds_tighter_than_negation(self, eq_string, expected):
+        assert self._evaluate(eq_string) == pytest.approx(expected)
+
+    @pytest.mark.parametrize(
+        "eq_string, expected",
+        [
+            ("X_0*-X_1", -6),
+            ("X_0--X_1", 5),
+            ("X_0+-X_1", -1),
+            ("--X_0", 2),
+            ("-X_0*X_1", -6),
+            ("X_0**-2", 1 / 4),
+            ("X_0**-2*X_1", 3 / 4),
+            ("X_0 - -2", 4),
+        ],
+    )
+    def test_negation_elsewhere(self, eq_string, expected):
+        assert self._evaluate(eq_string) == pytest.approx(expected)
+
+    def test_subtraction_does_not_depend_on_spacing(self):
+        spaced = eq_string_to_command_array_and_constants("X_0 - X_1")
+        unspaced = eq_string_to_command_array_and_constants("X_0-X_1")
+        np.testing.assert_array_equal(spaced[0], unspaced[0])
+        assert spaced[1:] == unspaced[1:]
+
+    def test_sympy_negated_power(self):
+        x_0 = sympy.Symbol("X_0")
+        assert self._evaluate(-(2**x_0)) == pytest.approx(-4)
+        assert self._evaluate(sympy.Integer(-2) ** x_0) == pytest.approx(4)
+
+    def test_dangling_minus(self):
+        with pytest.raises(RuntimeError, match="Dangling unary minus"):
+            eq_string_to_command_array_and_constants("X_0*-")
+
+
 class TestNamedParsing:
     def test_named_variables_parse_to_variable_indices(self):
         cmd, consts, ints = eq_string_to_command_array_and_constants(
@@ -158,6 +234,18 @@ class TestRoundTrip:
         console_str = get_formatted_string("console", cmd1, c1, i1)
         cmd2, c2, i2 = eq_string_to_command_array_and_constants(console_str)
         np.testing.assert_array_equal(cmd1, cmd2)
+
+
+    @pytest.mark.parametrize("base", ["(-2.5)", "2.5"])
+    @pytest.mark.parametrize("sign", ["", "-"])
+    def test_console_round_trip_of_signed_power(self, sign, base):
+        from bingo.expressions.agraph.pyagraph.formatting import get_formatted_string
+
+        cmd1, c1, i1 = eq_string_to_command_array_and_constants(f"{sign}{base}**X0")
+        console_str = get_formatted_string("console", cmd1, c1, i1)
+        cmd2, c2, i2 = eq_string_to_command_array_and_constants(console_str)
+        np.testing.assert_array_equal(cmd1, cmd2)
+        assert (c1, i1) == (c2, i2)
 
 
 class TestErrors:

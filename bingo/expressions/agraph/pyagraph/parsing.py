@@ -58,7 +58,10 @@ _FUNCTIONS = {
     "cb",
     "cube",
 }
-_PRECEDENCE = {"+": 0, "-": 0, "*": 1, "/": 1, "^": 2}
+# Internal token for negation. It cannot be produced by the tokenizer, so it
+# never collides with user-supplied names.
+_NEGATE = "unary -"
+_PRECEDENCE = {"+": 0, "-": 0, "*": 1, "/": 1, _NEGATE: 2, "^": 3}
 
 _OPERATOR_MAP = {
     "+": ADDITION,
@@ -99,7 +102,6 @@ _NUMBER_PATTERN = re.compile(r"(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?")
 _TOKEN_PATTERN = re.compile(
     r"\s*(\*\*|[+\-*/^()]|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[A-Za-z_]\w*)"
 )
-_NEGATIVE_PATTERN = re.compile(r"-([^\s\d])")
 _LEGACY_SYMBOL_PATTERN = re.compile(r"[XC]_?\d+", re.IGNORECASE)
 
 
@@ -211,7 +213,6 @@ def _eq_string_to_infix_tokens(eq_string):
     if any(bad in eq_string for bad in ["zoo", "I", "oo", "nan"]):
         raise RuntimeError("Cannot parse inf/complex")
     eq_string = eq_string.replace(")(", ")*(")
-    eq_string = _NEGATIVE_PATTERN.sub(r"-1 * \1", eq_string)
     tokens = []
     position = 0
     while position < len(eq_string):
@@ -227,6 +228,11 @@ def _eq_string_to_infix_tokens(eq_string):
 
 
 def _normalize_unary_minus(tokens):
+    """Separate negation from subtraction.
+
+    A negated number becomes a single negative literal unless it is the base
+    of a power, because ``-2**2`` means ``-(2**2)``.
+    """
     normalized = []
     i = 0
     while i < len(tokens):
@@ -238,11 +244,12 @@ def _normalize_unary_minus(tokens):
             if i + 1 >= len(tokens):
                 raise RuntimeError("Dangling unary minus")
             next_token = tokens[i + 1]
-            if _NUMBER_PATTERN.fullmatch(next_token):
+            is_power_base = i + 2 < len(tokens) and tokens[i + 2] == "^"
+            if _NUMBER_PATTERN.fullmatch(next_token) and not is_power_base:
                 normalized.append(f"-{next_token}")
                 i += 2
                 continue
-            normalized.extend(["-1", "*"])
+            normalized.append(_NEGATE)
         else:
             normalized.append(token)
         i += 1
@@ -253,22 +260,27 @@ def _infix_to_postfix(infix_tokens):
     stack = []
     output = []
     for token in infix_tokens:
-        if token in _OPERATORS:
+        if token == _NEGATE:
+            # Negation is a multiplication by -1 whose right operand is still
+            # to come, so nothing already on the stack can be applied yet.
+            output.append("-1")
+            stack.append(token)
+        elif token in _OPERATORS:
             while (
                 len(stack) > 0
-                and stack[-1] in _OPERATORS
+                and stack[-1] in _PRECEDENCE
                 and (
                     _PRECEDENCE[stack[-1]] > _PRECEDENCE[token]
                     or (_PRECEDENCE[stack[-1]] == _PRECEDENCE[token] and token != "^")
                 )
             ):
-                output.append(stack.pop())
+                output.append(_to_postfix_operator(stack.pop()))
             stack.append(token)
         elif token == "(" or token in _FUNCTIONS:
             stack.append(token)
         elif token == ")":
             while len(stack) > 0 and stack[-1] != "(":
-                output.append(stack.pop())
+                output.append(_to_postfix_operator(stack.pop()))
             if len(stack) == 0 or stack.pop() != "(":
                 raise RuntimeError("Mismatched parenthesis")
             if len(stack) > 0 and stack[-1] in _FUNCTIONS:
@@ -280,9 +292,13 @@ def _infix_to_postfix(infix_tokens):
         token = stack.pop()
         if token == "(":
             raise RuntimeError("Mismatched parenthesis")
-        output.append(token)
+        output.append(_to_postfix_operator(token))
 
     return output
+
+
+def _to_postfix_operator(token):
+    return "*" if token == _NEGATE else token
 
 
 def _postfix_to_command_array_and_constants(

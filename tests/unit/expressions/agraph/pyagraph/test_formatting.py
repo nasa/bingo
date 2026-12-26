@@ -323,6 +323,58 @@ class TestConsolePrecedence:
         )
         assert get_formatted_string("console", stack, (), ()) == "(X0*X1)**3"
 
+    @pytest.mark.parametrize(
+        "eq_format, expected",
+        [("console", "(X0**2)**3"), ("latex", "{({X0}^2)}^3")],
+    )
+    def test_cube_of_square(self, eq_format, expected):
+        """(X0**2)**3  (not X0**2**3, which means X0**8)"""
+        stack = np.array(
+            [[VARIABLE, 0, 0], [SQUARE, 0, 0], [CUBE, 1, 1]],
+            dtype=np.uint8,
+        )
+        assert get_formatted_string(eq_format, stack, (), ()) == expected
+
+    def test_power_left_child_square_needs_parens(self):
+        """(X0**2)**X1"""
+        stack = np.array(
+            [
+                [VARIABLE, 0, 0],
+                [SQUARE, 0, 0],
+                [VARIABLE, 1, 1],
+                [POWER, 1, 2],
+            ],
+            dtype=np.uint8,
+        )
+        assert get_formatted_string("console", stack, (), ()) == "(X0**2)**X1"
+
+    def test_power_right_child_square_no_parens(self):
+        """X0**X1**2  — already read as X0**(X1**2)."""
+        stack = np.array(
+            [
+                [VARIABLE, 0, 0],
+                [VARIABLE, 1, 1],
+                [SQUARE, 1, 1],
+                [POWER, 0, 2],
+            ],
+            dtype=np.uint8,
+        )
+        assert get_formatted_string("console", stack, (), ()) == "X0**X1**2"
+
+    def test_product_of_squares_no_parens(self):
+        """X0**2*X1**3"""
+        stack = np.array(
+            [
+                [VARIABLE, 0, 0],
+                [VARIABLE, 1, 1],
+                [SQUARE, 0, 0],
+                [CUBE, 1, 1],
+                [MULTIPLICATION, 2, 3],
+            ],
+            dtype=np.uint8,
+        )
+        assert get_formatted_string("console", stack, (), ()) == "X0**2*X1**3"
+
     def test_safe_power_terminals(self):
         """|X0|**X1  — left inside |…|, right unwrapped."""
         stack = np.array(

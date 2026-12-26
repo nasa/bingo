@@ -51,7 +51,7 @@ from .operators import (
 )
 
 # ------------------------------------------------------------------ #
-#  Operator precedence (binary arithmetic / power only)               #
+#  Operator precedence (infix operators only)                         #
 # ------------------------------------------------------------------ #
 
 _BINARY_PRECEDENCE = {
@@ -61,6 +61,8 @@ _BINARY_PRECEDENCE = {
     DIVISION: 1,
     POWER: 2,
     SAFE_POWER: 2,
+    SQUARE: 2,
+    CUBE: 2,
 }
 
 # ------------------------------------------------------------------ #
@@ -214,8 +216,9 @@ def _needs_parens(child_op, parent_op, position, eq_format):
         return False
 
     # position == "base" — SQUARE / CUBE operand
-    # Any binary-op child needs wrapping so that the exponent applies
-    # to the whole sub-expression, e.g. (X0+X1)**2 not X0+X1**2.
+    # Any infix child needs wrapping so that the exponent applies to the
+    # whole sub-expression, e.g. (X0+X1)**2 not X0+X1**2, and (X0**2)**3
+    # not X0**2**3.
     return True
 
 

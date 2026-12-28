@@ -169,6 +169,20 @@ class TestErrors:
         with pytest.raises(RuntimeError, match="inf/complex"):
             eq_string_to_command_array_and_constants("oo")
 
+    @pytest.mark.parametrize("token", ["zoo", "I", "oo", "nan"])
+    def test_inf_complex_tokens_are_rejected(self, token):
+        with pytest.raises(RuntimeError, match="inf/complex"):
+            eq_string_to_command_array_and_constants(f"X_0 + 2*{token}")
+
+    @pytest.mark.parametrize("name", ["I_sp", "Intensity", "room", "nanometers", "I"])
+    def test_names_containing_inf_complex_text(self, name):
+        cmd, _, _ = eq_string_to_command_array_and_constants(name, variables=(name,))
+        np.testing.assert_array_equal(cmd, [[VARIABLE, 0, 0]])
+
+        cmd, consts, _ = eq_string_to_command_array_and_constants(name, parameters=(name,))
+        np.testing.assert_array_equal(cmd, [[CONSTANT, 0, 0]])
+        assert consts == (1.0,)
+
     def test_named_mode_rejects_unknown_variable(self):
         with pytest.raises(RuntimeError, match="Unknown token y"):
             eq_string_to_command_array_and_constants(

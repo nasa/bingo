@@ -58,6 +58,7 @@ _FUNCTIONS = {
     "cb",
     "cube",
 }
+_INF_OR_COMPLEX = {"zoo", "I", "oo", "nan"}
 _PRECEDENCE = {"+": 0, "-": 0, "*": 1, "/": 1, "^": 2}
 
 _OPERATOR_MAP = {
@@ -197,7 +198,9 @@ def eq_string_to_command_array_and_constants(eq_string, *, variables=None, param
     variable_names = validate_variable_names(variables)
     parameter_names = validate_parameter_names(parameters, variables=variable_names)
     named_mode = variable_names is not None or parameter_names is not None
-    infix_tokens = _eq_string_to_infix_tokens(eq_string)
+    infix_tokens = _eq_string_to_infix_tokens(
+        eq_string, declared_names=(variable_names or ()) + (parameter_names or ())
+    )
     postfix_tokens = _infix_to_postfix(infix_tokens)
     return _postfix_to_command_array_and_constants(
         postfix_tokens,
@@ -207,9 +210,7 @@ def eq_string_to_command_array_and_constants(eq_string, *, variables=None, param
     )
 
 
-def _eq_string_to_infix_tokens(eq_string):
-    if any(bad in eq_string for bad in ["zoo", "I", "oo", "nan"]):
-        raise RuntimeError("Cannot parse inf/complex")
+def _eq_string_to_infix_tokens(eq_string, declared_names=()):
     eq_string = eq_string.replace(")(", ")*(")
     eq_string = _NEGATIVE_PATTERN.sub(r"-1 * \1", eq_string)
     tokens = []
@@ -221,6 +222,8 @@ def _eq_string_to_infix_tokens(eq_string):
                 break
             raise RuntimeError(f"Unknown token {eq_string[position:]}")
         token = match.group(1)
+        if token in _INF_OR_COMPLEX and token not in declared_names:
+            raise RuntimeError("Cannot parse inf/complex")
         tokens.append("^" if token == "**" else token)
         position = match.end()
     return _normalize_unary_minus(tokens)
